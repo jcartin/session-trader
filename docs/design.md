@@ -1,6 +1,6 @@
 # Session Trader: System and Operational Design
 
-Status: draft v0.8, 2026-10-17
+Status: draft v0.9, 2026-12-05
 Scope decisions agreed: listed US stocks between $1 and $5, **margin account
 with leverage disabled by configuration** (changed from cash account in v0.3,
 see C1, C2 and section 15), intraday only, advisory mode first, Alpaca first
@@ -246,6 +246,11 @@ Initial strategy set (each one small and testable on its own):
 3. **Relative volume momentum.** Among watchlist names, buy the one with the
    strongest 5-minute relative volume and positive 15-minute slope, only when
    the broad small-cap index is also positive.
+
+4. **Swing trendline.** Buy while price holds above a line through the last
+   two confirmed higher swing lows and trend strength (slope over return
+   volatility) clears a threshold; exit on the first close below the line.
+   `signal-engine.md` section 7.5.
 
 These are starting points for learning the machinery, not an edge claim.
 Expect to discard or heavily modify all three after backtesting.
@@ -664,6 +669,7 @@ wider spread model.
 
 - v0.1: initial scoping conversation.
 - v0.2: full system and operational design; OTC moved to future section.
+- v0.9: fourth starter strategy, swing trendline (5.3; `signal-engine.md` 7.5).
 - v0.8: simulation mode added as the fourth operating mode
   (`simulation-mode.md`); phase 2 split into 2a simulation and 2b broker
   paper; shadow simulation added to phase 3.

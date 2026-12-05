@@ -1,6 +1,6 @@
 # Signal Engine Design
 
-Status: draft v0.1, 2026-10-16
+Status: draft v0.2, 2026-12-05
 Companion to `design.md` sections 3, 5.3, 5.4 and 5.7; `backtester.md` sections 1 and 2; `data-layer.md` sections 2 and 5.
 
 The signal engine turns market data into ranked trade candidates. It never
@@ -340,6 +340,80 @@ Exit rule: `rel_volume(rel_volume_minutes)` falls below 1.0, or
   exists; otherwise `0.5 * (limit - stop) / limit - spread_pct`.
 - Nothing is emitted while `is_halted` or within 15 minutes of a resume.
 
+### 7.5 `swing_trendline` (swing-structure trendline)
+
+Idea: in an uptrend, price makes higher swing lows. A line through the last
+two of them is an adaptive support level; holding above it means the trend is
+intact, and the first close below it means it may not be. Trend strength is
+the line's slope measured against the stock's own volatility, not the angle
+on a chart, which depends on axis scaling.
+
+Status: signal core and chart implemented
+(`src/session_trader/signals/swing.py`, `trendline.py`, `swing_trendline.py`;
+chart in `src/session_trader/viz/trendline_chart.py`). Not yet wired to
+`MarketContext` or `Candidate`, which do not exist in code yet; until then
+`swing_trendline.run` walks a session's bars causally and returns signal marks
+(entries, exits, the line and strength at each bar) with no fills or costs.
+
+| Parameter | Default | Range |
+|---|---|---|
+| `pivot_k` | 3 | 1 to 20 |
+| `vol_window` | 30 | 5 to 390 |
+| `min_strength` | 0.05 | 0.0 to 5.0 |
+| `max_entry_distance_pct` | 0.02 | above 0 to 0.2 |
+| `stop_buffer_pct` | 0.003 | 0.0 to 0.05 |
+
+Defaults are uncalibrated starting points; the backtester sets them.
+
+**Swing pivots.** A swing low at bar `i` has a low strictly below the `pivot_k`
+bars before it and at or below the `pivot_k` bars after it (so a run of equal
+lows yields one pivot, the first). Swing highs mirror this. A pivot is only
+knowable once bar `i + pivot_k` has completed; it carries
+`confirmed_at = i + pivot_k` and is invisible to every decision before that bar.
+This is the look-ahead guard (section 3.1) for swing structure, and the most
+common way a trendline backtest cheats.
+
+**Support line.** Through the last two confirmed swing lows, only if the second
+is higher than the first. If the latest pair is not higher lows there is no
+line. Resistance lines (last two lower highs) are computed the same way for
+later short-side or breakout use; v1 is long only.
+
+**Strength.** `(slope / line_value_at_t) / sigma`, where `slope` is price change
+per bar and `sigma` is the sample standard deviation of the last `vol_window`
+one-bar log returns. Dimensionless and scale-free: multiplying every price by a
+constant leaves it unchanged. `None` until the window is full.
+
+Entry (flat, at the close of bar `t`): a support line exists and is not the
+line of the trade just exited; `close > line(t)`;
+`(close - line(t)) / line(t) <= max_entry_distance_pct` (no chasing far above
+the line); strength `>= min_strength`; `t` is not the last bar.
+
+Stop: the line's second swing low less `stop_buffer_pct`, rounded down to the
+tick. Fixed at entry.
+
+Exit, checked in order each bar: `stop` (low at or below the stop; marked at
+the lower of the open and the stop), `structure_break` (latest swing lows no
+longer higher lows), `close_through` (close below the current support line,
+which trails up as new higher lows confirm), `end_of_data`.
+
+When wired as a `Strategy`: `limit_price` = `min(ask, close * 1.003)`;
+`stop_price` as above; no fixed target, so `expected_edge_pct` uses the
+section 7.4 fallback; `confidence` scales with strength;
+`expected_hold` = 30 minutes. The inputs snapshot records both pivots
+(`index`, `confirmed_at`, `price`), the line value, strength and `sigma`.
+
+Known risks to test, not assume: on 1-minute bars of $1 to $5 names a
+1 to 2 percent spread is comparable to the distance from the line, so the
+close-through exit may churn; compare 1-minute and 5-minute bars in the
+walk-forward. Sizing comes from the risk manager's per-trade risk (0.5
+percent of equity, `design.md` 5.4), not from this strategy.
+
+The chart (`scripts/charts/trendline_chart.py`, `--demo` for synthetic bars or
+`--bars` for a Parquet or CSV file) writes one offline HTML file: candles,
+swing pivots, the support line (solid where it was known, dashed where drawn
+back to its first pivot), entry and exit marks, the strength panel and a trade
+table. It is for the operator only (`design.md` C15).
+
 ---
 
 ## 8. Configuration
@@ -365,6 +439,10 @@ strategies:
     version: 0.1.0
     enabled: false
     params: {min_rel_volume: 4.0}
+  - name: swing_trendline
+    version: 0.1.0
+    enabled: false
+    params: {pivot_k: 3, min_strength: 0.05}
 ```
 
 Changes follow `design.md` 6.4: a pull request with a walk-forward report
@@ -392,7 +470,12 @@ hash. Parameters never change mid-session.
 | vwap_reclaim fixture | Synthetic dip and reclaim emits once; a reclaim on low volume emits nothing. |
 | relvol_momentum index filter | Identical stock data with a negative index return emits nothing. |
 | Tick rounding | Limits round down, stops round down, to $0.01. |
+| swing pivots confirmed late | A swing low at bar `i` is absent from decisions before bar `i + pivot_k` and present from it on. |
+| swing_trendline no look-ahead | Running on bars truncated at `t` gives the same lines, strength and events before `t` as the full session. |
+| swing_trendline higher lows | A lower second swing low yields no support line; a `structure_break` exit only happens on a bar with no line, and a `close_through` exit only on a close below the line. |
+| Strength scale-free | Multiplying all prices by 10 leaves strength unchanged. |
 
 ## 10. Changelog
 
+- v0.2: `swing_trendline` added (section 7.5) with its signal core, tests and a local chart.
 - v0.1: initial design.

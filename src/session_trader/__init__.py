@@ -1,0 +1,1 @@
+"""Session Trader core package."""
