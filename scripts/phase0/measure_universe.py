@@ -5,7 +5,9 @@ Alpaca paper account. Read-only: it never places an order.
 
 Usage:
     python scripts/phase0/measure_universe.py --out data/phase0 [--top 50] [--days 20]
-        [--delisted SYM1,SYM2,...]
+        [--quote-sessions 5] [--delisted SYM1,SYM2,...]
+
+With no --delisted list, Q4 samples up to 25 inactive assets from Alpaca.
 
 Requires ALPACA_API_KEY and ALPACA_SECRET_KEY in the environment or in .env.
 
@@ -20,7 +22,7 @@ import csv
 import json
 import os
 import sys
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -118,7 +120,7 @@ def q2_universe(trading: TradingClient, data: StockHistoricalDataClient, feed: D
     symbols = [a.symbol for a in listed]
     print(f"Q2: {len(assets)} active assets, {len(listed)} tradable on listed exchanges")
 
-    end = datetime.now(timezone.utc) - timedelta(minutes=20)  # IEX free tier blocks the last 15 min
+    end = datetime.now(UTC) - timedelta(minutes=20)  # IEX free tier blocks the last 15 min
     start = end - timedelta(days=int(days * 1.6) + 5)
     rows: dict[str, list] = {}
     for i in range(0, len(symbols), 200):
@@ -153,8 +155,8 @@ def q2_universe(trading: TradingClient, data: StockHistoricalDataClient, feed: D
 # Q3: spreads, sparsity, simulated halts for the top N
 # ----------------------------------------------------------------------------
 def q3_microstructure(data: StockHistoricalDataClient, feed: DataFeed, out: Path,
-                      universe: list[dict], top: int, days: int) -> list[dict]:
-    end = datetime.now(timezone.utc) - timedelta(minutes=20)
+                      universe: list[dict], top: int, days: int, quote_sessions: int) -> list[dict]:
+    end = datetime.now(UTC) - timedelta(minutes=20)
     start = end - timedelta(days=int(days * 1.6) + 5)
     results = []
     for n, row in enumerate(universe[:top], 1):
@@ -170,16 +172,16 @@ def q3_microstructure(data: StockHistoricalDataClient, feed: DataFeed, out: Path
         sessions = {b["ts_et"].date() for b in bars}
         per_session = len(bars) / max(len(sessions), 1)
 
-        # Spread samples: a short quote window at each scheduled time over the last 5 sessions.
+        # Spread samples: a short quote window at each scheduled time over the last N sessions.
         spreads = []
-        for d in sorted(sessions)[-5:]:
+        for d in sorted(sessions)[-quote_sessions:]:
             for t in QUOTE_SAMPLE_TIMES:
                 t0 = datetime.combine(d, t, ET)
                 qreq = StockQuotesRequest(symbol_or_symbols=sym, start=t0,
                                           end=t0 + timedelta(seconds=30), limit=5, feed=feed)
                 try:
                     quotes = data.get_stock_quotes(qreq).data.get(sym, [])
-                except Exception as e:  # rate limits, entitlement errors
+                except Exception as e:  # noqa: BLE001 - rate limits, entitlement errors; log and continue
                     print(f"  {sym} quotes {d} {t}: {e}")
                     quotes = []
                 for q in quotes:
@@ -211,11 +213,24 @@ def q3_microstructure(data: StockHistoricalDataClient, feed: DataFeed, out: Path
 # ----------------------------------------------------------------------------
 # Q4: delisted ticker coverage
 # ----------------------------------------------------------------------------
+def inactive_sample(trading: TradingClient, n: int = 25) -> list[str]:
+    """Evenly spaced sample of Alpaca's inactive US equities (delisted, renamed, merged)."""
+    assets = trading.get_all_assets(GetAssetsRequest(asset_class=AssetClass.US_EQUITY,
+                                                     status=AssetStatus.INACTIVE))
+    # Plain tickers last seen on a listed exchange: skips OTC names, preferreds and CUSIPs.
+    syms = sorted(a.symbol for a in assets
+                  if a.symbol.isalpha() and str(a.exchange).split(".")[-1] in LISTED_EXCHANGES)
+    print(f"Q4: {len(syms)} inactive assets; sampling {min(n, len(syms))}")
+    return syms[::max(1, len(syms) // n)][:n]
+
+
 def q4_delisted(data: StockHistoricalDataClient, feed: DataFeed, out: Path,
                 delisted: list[str]) -> list[dict]:
+    if not delisted:
+        print("Q4: WARNING no symbols to check")
     results = []
-    end = datetime.now(timezone.utc)
-    start = end - timedelta(days=730)
+    end = datetime.now(UTC) - timedelta(minutes=20)  # same delay as Q2/Q3
+    start = end - timedelta(days=1095)  # 3 years: reaches 2024 delistings
     for sym in delisted:
         try:
             series = data.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=TimeFrame.Day,
@@ -223,8 +238,8 @@ def q4_delisted(data: StockHistoricalDataClient, feed: DataFeed, out: Path,
             first = series[0].timestamp.date().isoformat() if series else ""
             last = series[-1].timestamp.date().isoformat() if series else ""
             results.append({"symbol": sym, "daily_bars": len(series), "first": first, "last": last, "error": ""})
-        except Exception as e:
-            results.append({"symbol": sym, "daily_bars": 0, "first": "", "last": "", "error": str(e)[:120]})
+        except Exception as e:  # noqa: BLE001 - record the API error per symbol
+            results.append({"symbol": sym, "daily_bars": 0, "first": "", "last": "", "error": str(e).strip()[:120]})
         print(f"Q4: {sym}: {results[-1]}")
     with (out / "q4_delisted.csv").open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["symbol", "daily_bars", "first", "last", "error"])
@@ -253,8 +268,9 @@ def summarize(out: Path, q1: dict, universe: list[dict], micro: list[dict], deli
         f"- names with any simulated LULD breach: {sum(1 for m in micro if m['simulated_luld_breaches'])}/{len(micro)}", "",
         "## Q4 delisted coverage",
         *[f"- {d['symbol']}: {d['daily_bars']} daily bars {d['first']}..{d['last']} {d['error']}" for d in delisted],
-        "", "Note: on the IEX feed, spreads and volume understate consolidated reality (design.md C6).",
     ]
+    if feed == DataFeed.IEX:
+        lines += ["", "Note: on the IEX feed, spreads and volume understate consolidated reality (design.md C6)."]
     (out / "summary.md").write_text("\n".join(lines))
     print("\n".join(lines))
 
@@ -264,15 +280,18 @@ def main() -> None:
     ap.add_argument("--out", default="data/phase0")
     ap.add_argument("--top", type=int, default=50)
     ap.add_argument("--days", type=int, default=20)
-    ap.add_argument("--delisted", default="", help="comma-separated symbols known to be delisted")
+    ap.add_argument("--quote-sessions", type=int, default=5, help="recent sessions sampled for spreads")
+    ap.add_argument("--delisted", default="",
+                    help="comma-separated symbols known to be delisted; default samples Alpaca inactive assets")
     args = ap.parse_args()
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
 
     trading, data, feed = clients()
     q1 = q1_account_fields(trading, out)
     universe = q2_universe(trading, data, feed, out, args.days)
-    micro = q3_microstructure(data, feed, out, universe, args.top, args.days)
-    delisted = q4_delisted(data, feed, out, [s.strip().upper() for s in args.delisted.split(",") if s.strip()])
+    micro = q3_microstructure(data, feed, out, universe, args.top, args.days, args.quote_sessions)
+    syms = [s.strip().upper() for s in args.delisted.split(",") if s.strip()] or inactive_sample(trading)
+    delisted = q4_delisted(data, feed, out, syms)
     summarize(out, q1, universe, micro, delisted, feed)
 
 
