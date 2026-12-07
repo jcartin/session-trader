@@ -305,7 +305,7 @@ agent-operating-model.md  Agent roles, access matrix, note and review
                         templates, proposal format, calibration loop,
                         repository conventions.
 incidents/              One record per incident, YYYY-MM-DD-<slug>.md.
-phase0-results.md       Measured spreads, halts, universe size (when run).
+phase0-results.md       Measured spreads, halts, universe size (2026-12-07 run).
 ```
 
 ---

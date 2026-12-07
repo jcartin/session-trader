@@ -4,6 +4,11 @@ Usage:
     python scripts/charts/trendline_chart.py --demo [--seed 7] --out out/trendline.html
     python scripts/charts/trendline_chart.py --bars bars.parquet [--symbol ABCD] [--date 2026-12-01]
         --out out/trendline.html
+    python scripts/charts/trendline_chart.py --store data --symbol ABCD [--date 2026-12-01]
+        --out out/abcd.html
+
+--store reads bars written by scripts/ingest/fetch_minute_bars.py (regular
+session only); without --date it draws the most recent session.
 
 --bars takes Parquet or CSV with columns ts, open, high, low, close, volume
 (and symbol, if the file holds several). The output is one offline HTML file
@@ -18,6 +23,7 @@ from pathlib import Path
 
 import polars as pl
 
+from session_trader.marketdata.store import read_minute_bars, session_dates
 from session_trader.signals.swing_trendline import SwingTrendlineParams, run
 from session_trader.synthetic import regime_walk
 from session_trader.viz.trendline_chart import ET, render_html
@@ -43,6 +49,7 @@ def main() -> None:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--demo", action="store_true", help="synthetic bars")
     src.add_argument("--bars", type=Path)
+    src.add_argument("--store", type=Path, help="data root, e.g. data")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--symbol")
     ap.add_argument("--date", type=date.fromisoformat)
@@ -54,6 +61,20 @@ def main() -> None:
     if a.demo:
         df = regime_walk(seed=a.seed)
         title = f"swing_trendline on SYNTHETIC data (seed {a.seed})"
+    elif a.store:
+        if not a.symbol:
+            raise SystemExit("--store needs --symbol")
+        df = read_minute_bars(a.store, a.symbol)
+        days = session_dates(df)
+        if not days:
+            raise SystemExit(f"no stored bars for {a.symbol} under {a.store}")
+        day = a.date or days[-1]
+        df = read_minute_bars(a.store, a.symbol, day, day)
+        if df.is_empty():
+            raise SystemExit(
+                f"no bars for {a.symbol} on {day}; stored sessions: {days[0]}..{days[-1]}"
+            )
+        title = f"swing_trendline: {a.symbol.upper()} {day}"
     else:
         df = load_bars(a.bars, a.symbol, a.date)
         first = df["ts"][0]

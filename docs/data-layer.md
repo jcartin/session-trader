@@ -1,6 +1,6 @@
 # Data Layer Design
 
-Status: draft v0.2, 2026-10-16. Companion to `design.md` section 4,
+Status: draft v0.3, 2026-12-06. Companion to `design.md` section 4,
 `backtester.md` sections 1, 4, 5 and 7, and `screener.md` section 5.
 
 The data layer is the first code the project writes, because the phase 0
@@ -160,6 +160,14 @@ Implementations planned: `AlpacaVendor` (phase 0 onward), `PolygonVendor`
 (if phase 0 shows Alpaca lacks delisted coverage or NBBO history),
 `NasdaqHaltList` (halts only, scraped from the public halt page).
 
+Implemented so far (v0.3): `session_trader.marketdata.alpaca.AlpacaBars.minute_bars`
+(historical minute bars only, `Adjustment.RAW`, SIP feed by default, request
+window clipped to 20 minutes before now because the free plan refuses the
+latest 15 minutes of SIP) and `session_trader.marketdata.store` (`write_minute_bars`,
+`read_minute_bars`). The adapter builds only the historical data client, so it
+cannot reach an order endpoint. The rest of the protocol follows with the
+backtester.
+
 Vendor adapters write raw parquet and nothing else. Adjustment, flags and
 reference tables are computed by the loader from raw data, so a vendor swap
 never changes downstream logic.
@@ -215,6 +223,11 @@ which is how a bad vendor gets caught.
 | `ingest_halts` | 18:00 ET | the day's halt list |
 | `refresh_symbols` | 06:00 ET | assets endpoint, listing and delisting dates |
 
+`ingest_minutes_backfill` exists as `scripts/ingest/fetch_minute_bars.py`
+(`--symbols` or `--universe data/phase0/q2_universe.csv --top N`, one request
+per symbol per month). Writes merge into the monthly partition keyed on
+`(symbol, ts)`, last write wins, via a temp file and rename.
+
 All jobs are idempotent: re-running a day overwrites that day's parquet
 partition and recomputes derived rows for that day only.
 
@@ -257,6 +270,7 @@ assumptions.
 
 ## 9. Changelog
 
+- v0.3: Alpaca minute-bar adapter, Parquet store and backfill script implemented; phase 0 script defaults to the SIP feed.
 - v0.2: `symbol_attributes` history table for point-in-time reads, `filings`
   table, screener funnel and rejection tables, after `screener.md` review.
 - v0.1: initial design.
