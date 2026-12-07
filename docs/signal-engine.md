@@ -409,7 +409,7 @@ walk-forward. Sizing comes from the risk manager's per-trade risk (0.5
 percent of equity, `design.md` 5.4), not from this strategy.
 
 The chart (`scripts/charts/trendline_chart.py`, `--demo` for synthetic bars or
-`--bars` for a Parquet or CSV file) writes one offline HTML file: candles,
+`--bars` for a Parquet or CSV file, or `--store data --symbol X` for bars fetched into the local store) writes one offline HTML file: candles,
 swing pivots, the support line (solid where it was known, dashed where drawn
 back to its first pivot), entry and exit marks, the strength panel and a trade
 table. It is for the operator only (`design.md` C15).

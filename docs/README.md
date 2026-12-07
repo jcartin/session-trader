@@ -23,7 +23,7 @@ documents disagree, the component document is more recent and wins until
 | `operations.md` | Daily, weekly and monthly runbooks, monitoring thresholds, three-layer kill switch, change management, secrets, deployment, incident playbooks, phase gates |
 | `agent-operating-model.md` | Agent roles and access matrix, pre-session note and post-session review templates, tuning proposal format, calibration loop, repository conventions |
 | `incidents/` | One record per incident, `YYYY-MM-DD-<slug>.md`, template in `operations.md` |
-| `phase0-results.md` | Measured spreads, halt rates, universe size and data coverage, once the phase 0 script has been run |
+| `phase0-results.md` | Measured spreads, halt rates, universe size and data coverage from the 2026-12-07 phase 0 run |
 
 Reading order for a newcomer: `design.md` sections 1 to 3, then
 `regulatory-and-constraints.md`, then `operations.md`, then whichever

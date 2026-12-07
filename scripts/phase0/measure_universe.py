@@ -11,8 +11,8 @@ With no --delisted list, Q4 samples up to 25 inactive assets from Alpaca.
 
 Requires ALPACA_API_KEY and ALPACA_SECRET_KEY in the environment or in .env.
 
-STATUS: written without network access, so it has not been executed yet.
-Expect small API shape corrections on first run; the logic is the point.
+STATUS: first run 2026-12-07 on the SIP feed; results in docs/phase0-results.md.
+Defaults to the SIP feed; set ALPACA_FEED=iex to compare.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import csv
 import json
 import os
 import sys
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -87,9 +87,11 @@ def clients() -> tuple[TradingClient, StockHistoricalDataClient, DataFeed]:
     load_dotenv()
     key, secret = os.getenv("ALPACA_API_KEY"), os.getenv("ALPACA_SECRET_KEY")
     if not key or not secret:
-        sys.exit("Set ALPACA_API_KEY and ALPACA_SECRET_KEY (see .env.example)")
+        sys.exit("Set ALPACA_API_KEY and ALPACA_SECRET_KEY (see README, Running phase 0)")
     paper = os.getenv("ALPACA_PAPER", "true").lower() == "true"
-    feed = DataFeed.SIP if os.getenv("ALPACA_FEED", "iex").lower() == "sip" else DataFeed.IEX
+    # SIP by default: the free plan serves SIP history older than 15 minutes, and
+    # IEX alone understates volume and spreads in thin names (design.md C6).
+    feed = DataFeed.IEX if os.getenv("ALPACA_FEED", "sip").lower() == "iex" else DataFeed.SIP
     return TradingClient(key, secret, paper=paper), StockHistoricalDataClient(key, secret), feed
 
 
@@ -116,11 +118,11 @@ def q2_universe(trading: TradingClient, data: StockHistoricalDataClient, feed: D
                 out: Path, days: int) -> list[dict]:
     assets = trading.get_all_assets(GetAssetsRequest(asset_class=AssetClass.US_EQUITY,
                                                      status=AssetStatus.ACTIVE))
-    listed = [a for a in assets if a.tradable and str(a.exchange).split(".")[-1] in LISTED_EXCHANGES]
+    listed = [a for a in assets if a.tradable and getattr(a.exchange, "value", str(a.exchange)) in LISTED_EXCHANGES]
     symbols = [a.symbol for a in listed]
     print(f"Q2: {len(assets)} active assets, {len(listed)} tradable on listed exchanges")
 
-    end = datetime.now(UTC) - timedelta(minutes=20)  # IEX free tier blocks the last 15 min
+    end = datetime.now(UTC) - timedelta(minutes=20)  # free plan blocks the last 15 min of SIP
     start = end - timedelta(days=int(days * 1.6) + 5)
     rows: dict[str, list] = {}
     for i in range(0, len(symbols), 200):
@@ -254,7 +256,7 @@ def summarize(out: Path, q1: dict, universe: list[dict], micro: list[dict], deli
         vals = sorted(v for v in vals if v != "")
         return vals[len(vals) // 2] if vals else "n/a"
     lines = [
-        f"# Phase 0 results ({date.today().isoformat()}, feed={feed.value})", "",
+        f"# Phase 0 results ({datetime.now(ET).date().isoformat()}, feed={feed.value})", "",
         "## Q1 account fields",
         f"- day-trade era fields still present: {q1['day_trade_fields_present'] or 'none'}",
         f"- buying power fields: {q1['buying_power_fields']}", "",

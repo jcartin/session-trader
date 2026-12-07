@@ -17,12 +17,34 @@ decision to take with counsel, not a feature to add.
 
 ## Running phase 0
 
+Create a `.env` file in the repository root (it is gitignored) with your
+Alpaca **paper** keys. Never put live keys here.
+
+```
+ALPACA_API_KEY=your-paper-key-id
+ALPACA_SECRET_KEY=your-paper-secret
+ALPACA_PAPER=true
+ALPACA_FEED=sip
+```
+
+`sip` (all exchanges) works on the free plan for data older than 15 minutes,
+which is all these scripts request; `iex` is one exchange and understates
+volume and spreads in thin names (design.md C6).
+
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e .
-cp .env.example .env   # fill in Alpaca paper keys
 python scripts/phase0/measure_universe.py --out data/phase0 --delisted SYM1,SYM2
 ```
+
+Then fetch minute bars for the top names and chart one:
+
+```bash
+python scripts/ingest/fetch_minute_bars.py --universe data/phase0/q2_universe.csv --top 20 --days 30
+python scripts/charts/trendline_chart.py --store data --symbol ABCD --out out/abcd.html
+```
+
+Both scripts only read market data; neither can place an order.
 
 ## Trendline signal and chart
 
