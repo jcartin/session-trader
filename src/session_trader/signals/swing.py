@@ -41,13 +41,27 @@ def find_pivots(highs: Sequence[float], lows: Sequence[float], k: int) -> list[P
     n = len(lows)
     out: list[Pivot] = []
     for i in range(k, n - k):
-        lo = lows[i]
-        if lo < min(lows[i - k : i]) and lo <= min(lows[i + 1 : i + k + 1]):
-            out.append(Pivot(i, i + k, float(lo), "low"))
-        hi = highs[i]
-        if hi > max(highs[i - k : i]) and hi >= max(highs[i + 1 : i + k + 1]):
-            out.append(Pivot(i, i + k, float(hi), "high"))
+        out.extend(pivots_at(highs, lows, i, k))
     out.sort(key=lambda p: (p.confirmed_at, p.index, p.kind))
+    return out
+
+
+def pivots_at(highs: Sequence[float], lows: Sequence[float], i: int, k: int) -> list[Pivot]:
+    """Pivots printed at bar ``i``, which needs bars ``i - k`` to ``i + k`` to exist.
+
+    This is the incremental form of ``find_pivots``: a caller that has just
+    completed bar ``t`` asks about ``i = t - k``. Returns an empty list when
+    ``i`` is too close to either end of the data seen so far.
+    """
+    if i < k or i + k >= len(lows):
+        return []
+    out = []
+    lo = lows[i]
+    if lo < min(lows[i - k : i]) and lo <= min(lows[i + 1 : i + k + 1]):
+        out.append(Pivot(i, i + k, float(lo), "low"))
+    hi = highs[i]
+    if hi > max(highs[i - k : i]) and hi >= max(highs[i + 1 : i + k + 1]):
+        out.append(Pivot(i, i + k, float(hi), "high"))
     return out
 
 

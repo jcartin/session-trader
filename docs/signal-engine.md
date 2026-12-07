@@ -1,6 +1,6 @@
 # Signal Engine Design
 
-Status: draft v0.2, 2026-12-05
+Status: draft v0.3, 2026-12-07
 Companion to `design.md` sections 3, 5.3, 5.4 and 5.7; `backtester.md` sections 1 and 2; `data-layer.md` sections 2 and 5.
 
 The signal engine turns market data into ranked trade candidates. It never
@@ -212,6 +212,7 @@ Confidence mapping per strategy (documented here so it is not folklore):
 | orb_delayed | `clip(rel_volume_15m / 5, 0.2, 1.0)` |
 | vwap_reclaim | `clip(reclaim_volume_ratio / 3, 0.2, 1.0)` |
 | relvol_momentum | `clip(rel_volume_5m / 8, 0.2, 1.0) * (1 if index_return_15m > 0 else 0)` |
+| swing_trendline | `clip(strength / 0.5, 0.2, 1.0)` |
 
 ---
 
@@ -350,10 +351,13 @@ on a chart, which depends on axis scaling.
 
 Status: signal core and chart implemented
 (`src/session_trader/signals/swing.py`, `trendline.py`, `swing_trendline.py`;
-chart in `src/session_trader/viz/trendline_chart.py`). Not yet wired to
-`MarketContext` or `Candidate`, which do not exist in code yet; until then
-`swing_trendline.run` walks a session's bars causally and returns signal marks
-(entries, exits, the line and strength at each bar) with no fills or costs.
+chart in `src/session_trader/viz/trendline_chart.py`), and wired as a
+`Strategy` for the backtester (`src/session_trader/backtest/strategy.py`).
+`swing_trendline.run` still walks a session's bars causally and returns
+signal marks with no fills or costs; the adapter makes the same decisions
+through `entry_decision` and `exit_decision`, reading bars only from
+`MarketContext` and finding pivots incrementally with `swing.pivots_at`.
+A test drives both over the same bars and requires identical trades.
 
 | Parameter | Default | Range |
 |---|---|---|
@@ -477,5 +481,6 @@ hash. Parameters never change mid-session.
 
 ## 10. Changelog
 
+- v0.3: `swing_trendline` wired as a `Strategy` for the backtester; its confidence mapping added to section 5.
 - v0.2: `swing_trendline` added (section 7.5) with its signal core, tests and a local chart.
 - v0.1: initial design.

@@ -1,0 +1,169 @@
+"""Strategy protocol and the ``swing_trendline`` adapter (signal-engine.md 2, 4, 7.5).
+
+``Candidate`` carries the subset of the signal-engine.md section 4 schema the
+backtester uses; journal ids and the full input snapshot come with the live
+engine. The adapter keeps per-symbol state inside the instance, rebuilt from
+``MarketContext`` reads only, and makes its decisions with the same
+``entry_decision`` and ``exit_decision`` functions as ``swing_trendline.run``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any, Protocol
+
+from session_trader.backtest.context import MarketContext
+from session_trader.backtest.spread import round_down
+from session_trader.signals import swing_trendline as st
+from session_trader.signals.swing import Pivot, pivots_at
+from session_trader.signals.trendline import support_line, trend_strength
+
+
+@dataclass(frozen=True, slots=True)
+class Candidate:
+    ts: datetime
+    symbol: str
+    strategy: str
+    strategy_version: str
+    params_hash: str
+    reference_price: float
+    limit_price: float
+    stop_price: float
+    confidence: float
+    expected_hold: timedelta
+    expected_edge_pct: float
+    spread_pct: float | None
+    inputs: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ExitSignal:
+    reason: str
+
+
+@dataclass(slots=True)
+class OpenPosition:
+    """What a strategy may see of a position it owns."""
+
+    symbol: str
+    qty: int
+    avg_entry: float
+    stop: float
+    opened_at: datetime
+    candidate: Candidate
+
+
+class Strategy(Protocol):
+    name: str
+    version: str
+
+    def warmup_bars(self) -> int: ...
+    def on_bar(self, ctx: MarketContext) -> list[Candidate]: ...
+    def exit_rule(self, position: OpenPosition, ctx: MarketContext) -> ExitSignal | None: ...
+    def on_position_closed(self, position: OpenPosition) -> None: ...
+
+
+@dataclass(slots=True)
+class _SymbolState:
+    day: date
+    highs: list[float] = field(default_factory=list)
+    lows: list[float] = field(default_factory=list)
+    closes: list[float] = field(default_factory=list)
+    last_ts: datetime | None = None
+    known: list[Pivot] = field(default_factory=list)
+    last_line_key: tuple[int, int] | None = None
+
+
+class SwingTrendlineStrategy:
+    name = st.NAME
+    version = st.VERSION
+
+    def __init__(self, params: st.SwingTrendlineParams | None = None):
+        self.params = params or st.SwingTrendlineParams()
+        self.params_hash = _params_hash(self.params)
+        self._state: dict[str, _SymbolState] = {}
+
+    def warmup_bars(self) -> int:
+        return max(2 * self.params.pivot_k + 1, self.params.vol_window + 1)
+
+    def _update(self, ctx: MarketContext, symbol: str) -> _SymbolState | None:
+        s = self._state.get(symbol)
+        if s is None or s.day != ctx.day:
+            s = self._state[symbol] = _SymbolState(ctx.day)
+        last = ctx.bars(symbol, 1)
+        if not last or last[0].ts == s.last_ts:
+            return s if s.closes else None
+        b = last[0]
+        s.last_ts = b.ts
+        s.highs.append(b.high)
+        s.lows.append(b.low)
+        s.closes.append(b.close)
+        t = len(s.closes) - 1
+        s.known.extend(pivots_at(s.highs, s.lows, t - self.params.pivot_k, self.params.pivot_k))
+        return s
+
+    def on_bar(self, ctx: MarketContext) -> list[Candidate]:
+        symbol = ctx.symbol
+        assert symbol is not None
+        s = self._update(ctx, symbol)
+        if s is None or len(s.closes) < self.warmup_bars():
+            return []
+        p = self.params
+        t = len(s.closes) - 1
+        close = s.closes[t]
+        line = support_line(s.known)
+        strength = trend_strength(line, s.closes, t, p.vol_window) if line else None
+        stop = st.entry_decision(line, strength, close, t, s.last_line_key, p)
+        if stop is None or line is None or strength is None:
+            return []
+        q = ctx.quote(symbol)
+        if q is None:
+            return []
+        limit = round_down(min(q.ask, close * (1 + 0.003)), 0.01)
+        spread = q.spread_pct
+        edge = 0.5 * (limit - stop) / limit - spread / 100.0
+        return [
+            Candidate(
+                ts=ctx.now(),
+                symbol=symbol,
+                strategy=self.name,
+                strategy_version=self.version,
+                params_hash=self.params_hash,
+                reference_price=close,
+                limit_price=limit,
+                stop_price=stop,
+                confidence=min(1.0, max(0.2, strength / 0.5)),
+                expected_hold=timedelta(minutes=30),
+                expected_edge_pct=edge,
+                spread_pct=spread,
+                inputs={
+                    "line_key": st.line_key(line),
+                    "p1": (line.p1.index, line.p1.confirmed_at, line.p1.price),
+                    "p2": (line.p2.index, line.p2.confirmed_at, line.p2.price),
+                    "line_value": line.value_at(t),
+                    "strength": strength,
+                    "bar_index": t,
+                    "quote": (q.bid, q.ask, q.source),
+                },
+            )
+        ]
+
+    def exit_rule(self, position: OpenPosition, ctx: MarketContext) -> ExitSignal | None:
+        s = self._state.get(position.symbol)
+        if s is None or s.day != ctx.day or not s.closes:
+            return None
+        t = len(s.closes) - 1
+        reason = st.exit_decision(support_line(s.known), s.closes[t], t)
+        return ExitSignal(reason) if reason else None
+
+    def on_position_closed(self, position: OpenPosition) -> None:
+        s = self._state.get(position.symbol)
+        if s is not None:
+            s.last_line_key = position.candidate.inputs.get("line_key")
+
+
+def _params_hash(params: st.SwingTrendlineParams) -> str:
+    import hashlib
+
+    return hashlib.sha256(params.model_dump_json().encode()).hexdigest()[:16]

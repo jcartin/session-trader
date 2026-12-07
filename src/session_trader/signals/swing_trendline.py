@@ -102,6 +102,44 @@ def _round_down(price: float) -> float:
     return math.floor(price / TICK + 1e-9) * TICK
 
 
+def line_key(line: Trendline) -> tuple[int, int]:
+    """Identity of a support line within a session: its two pivot bars."""
+    return (line.p1.index, line.p2.index)
+
+
+def entry_decision(
+    line: Trendline | None,
+    strength: float | None,
+    close: float,
+    t: int,
+    last_line_key: tuple[int, int] | None,
+    p: SwingTrendlineParams,
+) -> float | None:
+    """Entry rule at the close of bar ``t`` when flat. Returns the stop, or None.
+
+    Shared by ``run`` and the backtester's strategy adapter so the two cannot
+    drift apart.
+    """
+    if line is None or strength is None:
+        return None
+    if line_key(line) == last_line_key:
+        return None
+    lv = line.value_at(t)
+    if close <= lv or (close - lv) / lv > p.max_entry_distance_pct or strength < p.min_strength:
+        return None
+    stop = _round_down(line.p2.price * (1.0 - p.stop_buffer_pct))
+    return stop if stop < close else None
+
+
+def exit_decision(line: Trendline | None, close: float, t: int) -> ExitReason | None:
+    """Rule-based exits at the close of bar ``t`` when long (the stop is separate)."""
+    if line is None:
+        return "structure_break"
+    if close < line.value_at(t):
+        return "close_through"
+    return None
+
+
 def run(
     opens: Sequence[float],
     highs: Sequence[float],
@@ -142,29 +180,23 @@ def run(
             price = closes[t]
             if lows[t] <= stop:
                 reason, price = "stop", min(opens[t], stop)
-            elif line is None:
-                reason = "structure_break"
-            elif closes[t] < lv:
-                reason = "close_through"
-            elif t == n - 1:
-                reason = "end_of_data"
+            else:
+                reason = exit_decision(line, closes[t], t)
+                if reason is None and t == n - 1:
+                    reason = "end_of_data"
             if reason is not None:
                 out.events.append(SignalEvent(t, "exit", price, reason, lv, s))
                 position = None
             continue
 
-        if line is None or s is None or t == n - 1:
+        if t == n - 1:
             continue
-        key = (line.p1.index, line.p2.index)
-        if key == last_line_key:
+        stop = entry_decision(line, s, closes[t], t, last_line_key, p)
+        if stop is None:
             continue
-        c = closes[t]
-        if c <= lv or (c - lv) / lv > p.max_entry_distance_pct or s < p.min_strength:
-            continue
-        stop = _round_down(line.p2.price * (1.0 - p.stop_buffer_pct))
-        if stop >= c:
-            continue
-        position = SignalEvent(t, "entry", c, "line_hold", lv, s, stop)
+        assert line is not None
+        key = line_key(line)
+        position = SignalEvent(t, "entry", closes[t], "line_hold", lv, s, stop)
         out.events.append(position)
         last_line_key = key
 
