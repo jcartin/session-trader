@@ -230,7 +230,7 @@ def q4_delisted(data: StockHistoricalDataClient, feed: DataFeed, out: Path,
         print("Q4: WARNING no symbols to check")
     results = []
     end = datetime.now(UTC) - timedelta(minutes=20)  # same delay as Q2/Q3
-    start = end - timedelta(days=730)
+    start = end - timedelta(days=1095)  # 3 years: reaches 2024 delistings
     for sym in delisted:
         try:
             series = data.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=TimeFrame.Day,
