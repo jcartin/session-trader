@@ -1,6 +1,6 @@
 # Risk Manager Design
 
-Status: draft v0.1, 2026-10-16
+Status: draft v0.2, 2026-12-07
 Companion to `design.md` sections 2 (C1, C3, C4, C5, C11), 5.4, 5.6, 5.7, 6.4 and 8; `backtester.md` sections 2 and 3; `data-layer.md` section 2.
 
 The risk manager is the one component that can turn a strategy's `Candidate` into an `OrderIntent`. Strategies propose, the risk manager disposes. It is deliberately dull: a fixed chain of pure functions over typed inputs, with every decision journaled, so that no trade can ever be placed that the rules did not explicitly allow, and so that every rejection can be explained after the fact.
@@ -115,12 +115,14 @@ All quantities are whole shares; every division floors. Fractional shares are ne
 | Case | Limit | Stop | adv20 $ | 15m vol | Gross exp. | risk_size | notional_cap | adv_cap | recent_cap | leverage_cap | Size | Binding |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | A | 2.50 | 2.40 | 8,000,000 | 60,000 | 0 | 250 | 200 | 16,000 | 1,200 | 2,000 | 200 | notional |
-| B | 1.20 | 1.17 | 2,500,000 | 15,000 | 0 | 833 | 416 | 104 | 300 | 4,166 | 104 | adv |
-| C | 4.80 | 4.50 | 30,000,000 | 200,000 | 4,600 | 83 | 104 | 312 | 4,000 | 83 | 83 | risk and leverage tie |
-| D | 3.10 | 3.08 | 5,000,000 | 9,000 | 0 | 1,250 | 161 | 80 | 180 | 1,612 | 80 | adv |
-| E | 1.05 | 1.04 | 2,100,000 | 400 | 0 | 2,500 | 476 | 100 | 8 | 4,761 | reject | recent, below min_shares |
+| B | 1.20 | 1.17 | 2,500,000 | 15,000 | 0 | 833 | 416 | 10,416 | 300 | 4,166 | 300 | recent |
+| C | 4.80 | 4.50 | 30,000,000 | 200,000 | 4,600 | 83 | 104 | 31,250 | 4,000 | 83 | 83 | risk and leverage tie |
+| D | 3.10 | 3.08 | 5,000,000 | 9,000 | 0 | 1,250 | 161 | 8,064 | 180 | 1,612 | 161 | notional |
+| E | 1.05 | 1.03 | 2,100,000 | 400 | 0 | 1,250 | 476 | 10,000 | 8 | 4,761 | reject | recent, below min_shares |
 
-Case B is the instructive one: a $1.20 stock with a 3-cent stop allows 833 shares by risk, but the ADV cap holds it to 104. The journal records `participation_adv` as the binding rule. If that rule binds often, the universe is too thin for the account, not the other way round.
+Case B is the instructive one: a $1.20 stock with a 3-cent stop allows 833 shares by risk, and the notional cap allows 416, but the trailing 15-minute volume holds it to 300. The journal records `participation_recent` as the binding rule. If that rule binds often, the universe is too thin for the account, not the other way round.
+
+The ADV cap does not bind at this account size. At 0.5 percent of `adv20_dollar` it allows more notional than the 10 percent notional cap whenever ADV is above $100,000, and the screener's floor is $2M. It starts to matter near $400,000 of equity. (v0.1 of this table divided the ADV cap by a further 100 in cases B to E; the formula above is the contract and the code follows it.)
 
 Case E shows the recent-volume cap doing its job in a dead tape: 400 shares traded in 15 minutes means we may take 8, which is below `min_shares`, so there is no trade.
 
@@ -293,7 +295,7 @@ Unit tests, one rule at a time, with table-driven inputs:
 | RM-13 | weekly_loss_limit | week_pnl -200 on 5000 | reject |
 | RM-14 | consecutive_loss_brake | closes today: L, L, L | reject; L, L, W, L allow |
 | RM-15 | sizing | case A in 3.1 | size 200, binding `max_notional` |
-| RM-16 | sizing | case B | size 104, binding `participation_adv` |
+| RM-16 | sizing | case B | size 300, binding `participation_recent` |
 | RM-17 | sizing | case E | reject `size_below_minimum`, binding `participation_recent` |
 | RM-18 | leverage_gate | equity 5000, gross 4700, candidate 200 x 2.50 | reject |
 | RM-19 | leverage_gate | equity 5000, gross 4400, candidate 200 x 2.50 | allow, cap 240 so size 200 |
@@ -319,5 +321,7 @@ Integration tests run the chain inside the backtester (`backtester.md` section 1
 3. Whether `recent_cap` should use 15 minutes or a configurable window. Fixed at 15 for v1 to match the market impact formula in `backtester.md` section 3.
 
 ## 11. Changelog
+
+- v0.2: section 3.1 worked examples corrected (ADV cap in cases B to E, case E stop so the risk column holds, RM-16); `leverage_gate` rejects when the exposure room is below the size the other caps allow (RM-18, RM-19); implemented in `src/session_trader/backtest/risk.py`.
 
 - v0.1: initial design.

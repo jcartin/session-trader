@@ -1,6 +1,6 @@
 # Backtester Design
 
-Status: draft v0.2, 2026-10-17. Companion to `design.md` sections 3, 5 and 7, and `simulation-mode.md`.
+Status: draft v0.3, 2026-12-07; slice A implemented (section 12). Companion to `design.md` sections 3, 5 and 7, and `simulation-mode.md`.
 
 The backtester exists to answer one question honestly: would this strategy,
 run through this risk manager, against these fills, have had positive
@@ -82,10 +82,15 @@ quote or bar.
   at the bid minus `flatten_impact` (section 3).
 
 **Protective stop:** modeled as a stop-limit at the broker. Triggers when
-the bar's low touches the stop price. Fill price is the stop price minus a
-gap term: the larger of one tick and the bar's open-to-low distance scaled
-by `stop_gap_factor` (default 0.5). Penny stocks gap through stops; the model
-must not assume the stop price.
+the bar's low touches the stop price. Fill price is `ref` minus a gap term,
+where `ref` is the lower of the stop and the bar's open (a bar that opens
+below the stop has already gapped through it) and the gap is the larger of
+one tick and the `ref`-to-low distance scaled by `stop_gap_factor` (default
+0.5), floored at the bar's low minus one tick. Penny stocks gap through
+stops; the model must not assume the stop price. The stop is evaluated
+before the exit ladder within a bar and stays live while the ladder works,
+which is the pessimistic ordering (live, `execution.md` EX-21 cancels it
+first; the backtest keeps it as the backstop).
 
 The fill model has a `pessimism` setting with three levels used in reports:
 
@@ -285,7 +290,50 @@ attached to pull requests that change `strategies.yaml`.
 Steps 1 to 5 give a usable backtester for the three starter strategies.
 Steps 6 to 9 make it honest enough for a go decision.
 
-## 12. Changelog
+## 12. Implementation status
+
+Slice A (build order steps 1 to 5, plus the fee table) is in
+`src/session_trader/backtest/`, run with `scripts/backtest/run_backtest.py`:
+
+| Module | Covers |
+|---|---|
+| `data.py` | per-session bars from the raw store, quality flags (section 7), `adv20` from prior sessions' dollar volume |
+| `context.py` | `MarketContext` with the look-ahead guard (`signal-engine.md` 3.1) |
+| `engine.py` | the replay loop of section 1, session clock (entry window, FLATTENING at 15:45, forced close after the last bar) |
+| `broker.py` | the realistic fill model of section 2, participation cap, entry TTL, exit ladder, stop gap |
+| `spread.py` | spread sources 2 and 3 of section 4, synthetic quotes on the tick grid |
+| `fees.py` | the date-ranged fee table of section 6 |
+| `risk.py` | the entry rule chain and sizing of `risk-manager.md` 2 and 3 |
+| `strategy.py` | `swing_trendline` as a `Strategy`, sharing its rules with the signal core |
+| `report.py` | the run directory and report of section 10, realistic level only |
+
+How slice A approximates what it does not have yet:
+
+- **Quotes** are synthetic around bar prices: the bid and ask sit half the
+  modeled spread either side, rounded outward to the cent. "The ask at the
+  next quote" is the ask around the next bar's open; the bar-only test uses
+  the ask around the bar's low (entries) or the bid around its high (exits).
+  On a $2 stock one cent is 0.5 percent, so the `execution.md` 3 slippage
+  budget of 0.3 percent (`slippage_gate`) rejects most entries below about
+  $3.33 unless the last trade is at the ask. Reports show this in the
+  rejection mix.
+- **Spread** per symbol comes from a measured median (`--spreads` with the
+  phase 0 Q3 CSV) or the price-band prior. Stored NBBO is slice B.
+- **Rules not run**: `session_state` (the engine only offers candidates
+  inside the entry window), `symbol_tradable`, `settled_cash_gate` and the
+  ownership cap. Halt inputs are always "not halted" until step 6.
+- **Flatten**: the marketable limit fills at the bid around the bar's open,
+  with no market impact until step 8.
+- **Determinism**: slice A draws no random numbers; the seed is recorded
+  for the steps that will.
+
+Slice B: steps 6 to 9, the point-in-time universe of section 7 including
+delisted names (`phase0-results.md` Q4), and the walk-forward harness.
+
+## 13. Changelog
+
+- v0.3: slice A implemented (section 12); stop gap measured from the lower of
+  the stop and the open, floored at the low minus a tick.
 
 - v0.2: shared fill engine with simulation mode noted; equivalence section renamed.
 - v0.1: initial design.

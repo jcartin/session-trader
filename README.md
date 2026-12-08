@@ -57,5 +57,20 @@ pytest && ruff check src tests scripts/charts
 See `docs/signal-engine.md` section 7.5. Charts are local files for your own
 use only.
 
-Status: design phase plus the phase 0 measurement script and the swing
-trendline signal core. See `docs/design.md` section 10 for the roadmap.
+## Backtest
+
+```bash
+python scripts/backtest/run_backtest.py --store data --start 2026-10-01 --end 2026-11-30 \
+    --universe data/phase0/q2_universe.csv --top 20 \
+    --spreads data/phase0/q3_microstructure.csv --out runs
+```
+
+Replays stored minute bars through `swing_trendline`, the risk chain and the
+realistic fill model, and writes `runs/<run id>/` with the config, data
+manifest, trades, fills and `report.md`. Fetch bars first (above); the window
+needs about 20 earlier sessions in the store for the ADV input. See
+`docs/backtester.md` section 12 for what this first slice models and what it
+does not yet.
+
+Status: design phase plus the phase 0 measurement script, the swing
+trendline signal core, the Alpaca minute-bar store and backtester slice A. See `docs/design.md` section 10 for the roadmap.
