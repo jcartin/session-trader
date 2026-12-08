@@ -1,6 +1,6 @@
 # Backtester Design
 
-Status: draft v0.4, 2026-12-08; slice A implemented (section 12). Companion to `design.md` sections 3, 5 and 7, and `simulation-mode.md`.
+Status: draft v0.5, 2026-12-08; slice A implemented (section 12). Companion to `design.md` sections 3, 5 and 7, and `simulation-mode.md`.
 
 The backtester exists to answer one question honestly: would this strategy,
 run through this risk manager, against these fills, have had positive
@@ -304,7 +304,7 @@ Slice A (build order steps 1 to 5, plus the fee table) is in
 | `spread.py` | spread sources 2 and 3 of section 4, synthetic quotes on the tick grid |
 | `fees.py` | the date-ranged fee table of section 6 |
 | `risk.py` | the entry rule chain and sizing of `risk-manager.md` 2 and 3 |
-| `strategy.py` | `swing_trendline` as a `Strategy`, sharing its rules with the signal core |
+| `strategy.py` | `swing_trendline` and `breakout_retest` as `Strategy` adapters, sharing their rules with the signal cores |
 | `report.py` | the run directory and report of section 10, realistic level only |
 
 How slice A approximates what it does not have yet:
@@ -330,7 +330,9 @@ How slice A approximates what it does not have yet:
 `scripts/backtest/sweep.py` is a first, fixed-split version of section 8:
 it runs a parameter grid on a tuning window, runs the best few by expectancy
 in R (and the defaults) once on a later test window, and reports the number
-of combinations tried. The full rolling walk-forward and the deflation factor
+of combinations tried. `--strategy` picks the grid (`swing_trendline`,
+`breakout_retest`, or `breakout_retest_filters`, the second
+`breakout_retest` grid over stop floors and the volume filter); the test rows also list the exit reasons. The full rolling walk-forward and the deflation factor
 come with slice B.
 
 Slice B: steps 6 to 9, the point-in-time universe of section 7 including
@@ -338,6 +340,7 @@ delisted names (`phase0-results.md` Q4), and the walk-forward harness.
 
 ## 13. Changelog
 
+- v0.5: `breakout_retest` adapter; the sweep takes `--strategy` and reports exit reasons.
 - v0.4: fixed-split parameter sweep script (section 12).
 
 - v0.3: slice A implemented (section 12); stop gap measured from the lower of

@@ -32,7 +32,7 @@ from session_trader.backtest.strategy import (
     Candidate,
     OpenPosition,
     Strategy,
-    SwingTrendlineStrategy,
+    make_strategy,
 )
 
 
@@ -137,7 +137,7 @@ class _Runner:
         self.ex = cfg.execution
         self.spread = SpreadModel(cfg.spread, self.ex.tick)
         self.broker = BacktestBroker(self.ex, self.spread, fees or FeeSchedule.default())
-        self.strat: Strategy = strategy or SwingTrendlineStrategy(cfg.strategy)
+        self.strat: Strategy = strategy or make_strategy(cfg.strategy)
         self.symbols = {s.upper() for s in cfg.symbols}
         self.equity = cfg.starting_equity
         self.start_of_week = self.equity

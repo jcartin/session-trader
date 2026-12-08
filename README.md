@@ -65,7 +65,8 @@ python scripts/backtest/run_backtest.py --store data --start 2026-10-01 --end 20
     --spreads data/phase0/q3_microstructure.csv --out runs
 ```
 
-Replays stored minute bars through `swing_trendline`, the risk chain and the
+Replays stored minute bars through `swing_trendline` (or `breakout_retest`,
+through the sweep below), the risk chain and the
 realistic fill model, and writes `runs/<run id>/` with the config, data
 manifest, trades, fills and `report.md`. Fetch bars first (above); the window
 needs about 20 earlier sessions in the store for the ADV input. See
@@ -79,6 +80,9 @@ python scripts/backtest/sweep.py --store data --tune 2026-09-02:2026-10-30 \
     --test 2026-11-02:2026-12-05 --universe data/phase0/q2_universe.csv --top 20 \
     --spreads data/phase0/q3_microstructure.csv --out runs
 ```
+
+Add `--strategy breakout_retest` to sweep the trendline breakout-and-retest
+strategy (`docs/signal-engine.md` section 7.6) instead of `swing_trendline`.
 
 Status: design phase plus the phase 0 measurement script, the swing
 trendline signal core, the Alpaca minute-bar store and backtester slice A. See `docs/design.md` section 10 for the roadmap.

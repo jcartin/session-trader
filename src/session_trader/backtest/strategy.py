@@ -1,4 +1,5 @@
-"""Strategy protocol and the ``swing_trendline`` adapter (signal-engine.md 2, 4, 7.5).
+"""Strategy protocol and the ``swing_trendline`` and ``breakout_retest`` adapters
+(signal-engine.md 2, 4, 7.5, 7.6).
 
 ``Candidate`` carries the subset of the signal-engine.md section 4 schema the
 backtester uses; journal ids and the full input snapshot come with the live
@@ -16,9 +17,10 @@ from typing import Any, Protocol
 from session_trader.backtest.context import MarketContext
 from session_trader.backtest.data import ET
 from session_trader.backtest.spread import round_down
+from session_trader.signals import breakout_retest as br
 from session_trader.signals import swing_trendline as st
 from session_trader.signals.swing import Pivot, pivots_at
-from session_trader.signals.trendline import support_line, trend_strength
+from session_trader.signals.trendline import Trendline, support_line, trend_strength
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,13 +71,15 @@ class Strategy(Protocol):
 class _SymbolState:
     day: date
     bucket: int | None = None  # index of the bar being built (bar_minutes > 1)
-    acc: list[float] | None = None  # high, low, close of that bar so far
+    acc: list[float] | None = None  # high, low, close, volume of that bar so far
     highs: list[float] = field(default_factory=list)
     lows: list[float] = field(default_factory=list)
     closes: list[float] = field(default_factory=list)
+    volumes: list[float] = field(default_factory=list)
     last_ts: datetime | None = None
     known: list[Pivot] = field(default_factory=list)
     last_line_key: tuple[int, int] | None = None
+    tracker: br.RetestTracker | None = None  # breakout_retest only
 
 
 class SwingTrendlineStrategy:
@@ -108,7 +112,7 @@ class SwingTrendlineStrategy:
         s.last_ts = b.ts
         m = self.params.bar_minutes
         if m == 1:
-            self._append(s, b.high, b.low, b.close)
+            self._append(s, b.high, b.low, b.close, b.volume)
             return s, True
         et = b.ts.astimezone(ET)
         minute = (et.hour * 60 + et.minute) - (9 * 60 + 30)
@@ -119,17 +123,20 @@ class SwingTrendlineStrategy:
             completed = True
             s.acc = None
         if s.acc is None:
-            s.bucket, s.acc = bucket, [b.high, b.low, b.close]
+            s.bucket, s.acc = bucket, [b.high, b.low, b.close, b.volume]
         else:
-            s.acc = [max(s.acc[0], b.high), min(s.acc[1], b.low), b.close]
+            s.acc = [max(s.acc[0], b.high), min(s.acc[1], b.low), b.close, s.acc[3] + b.volume]
         if offset == m - 1:
             self._append(s, *s.acc)
             s.acc = None
             completed = True
         return (s if s.closes else None), completed
 
-    def _append(self, s: _SymbolState, high: float, low: float, close: float) -> None:
+    def _append(
+        self, s: _SymbolState, high: float, low: float, close: float, volume: float
+    ) -> None:
         s.highs.append(high)
+        s.volumes.append(volume)
         s.lows.append(low)
         s.closes.append(close)
         t = len(s.closes) - 1
@@ -195,7 +202,100 @@ class SwingTrendlineStrategy:
             s.last_line_key = position.candidate.inputs.get("line_key")
 
 
-def _params_hash(params: st.SwingTrendlineParams) -> str:
+class BreakoutRetestStrategy(SwingTrendlineStrategy):
+    """Adapter for ``breakout_retest``; reuses the bar building and pivots above.
+
+    Every completed bar steps the same ``RetestTracker`` that
+    ``breakout_retest.run`` uses. Exits beyond the broker's stop come from
+    ``breakout_retest.exit_decision`` with the line and target recorded in
+    the candidate, evaluated on the latest completed ``bar_minutes`` bar.
+    """
+
+    name = br.NAME
+    version = br.VERSION
+
+    def __init__(self, params: br.BreakoutRetestParams | None = None):
+        self.params = params or br.BreakoutRetestParams()  # type: ignore[assignment]
+        self.params_hash = _params_hash(self.params)
+        self._state: dict[str, _SymbolState] = {}
+
+    def warmup_bars(self) -> int:
+        return self.params.warmup_bars()  # type: ignore[attr-defined]
+
+    def on_bar(self, ctx: MarketContext) -> list[Candidate]:
+        symbol = ctx.symbol
+        assert symbol is not None
+        s, completed = self._update(ctx, symbol)
+        if s is None or not completed:
+            return []
+        p: br.BreakoutRetestParams = self.params  # type: ignore[assignment]
+        if s.tracker is None:
+            s.tracker = br.RetestTracker(p)
+        t = len(s.closes) - 1
+        e = s.tracker.step(t, s.highs, s.lows, s.closes, s.known, s.volumes)
+        if e is None:
+            return []
+        q = ctx.quote(symbol)
+        if q is None:
+            return []
+        limit = round_down(min(q.ask, e.price * (1 + 0.003)), 0.01)
+        if limit <= e.stop:
+            return []
+        spread = q.spread_pct
+        edge = (e.target - limit) / limit - spread / 100.0
+        line = e.line
+        return [
+            Candidate(
+                ts=ctx.now(),
+                symbol=symbol,
+                strategy=self.name,
+                strategy_version=self.version,
+                params_hash=self.params_hash,
+                reference_price=e.price,
+                limit_price=limit,
+                stop_price=e.stop,
+                confidence=1.0,
+                expected_hold=timedelta(minutes=30),
+                expected_edge_pct=edge,
+                spread_pct=spread,
+                inputs={
+                    "line_key": br.line_key(line),
+                    "p1": (line.p1.index, line.p1.confirmed_at, line.p1.price),
+                    "p2": (line.p2.index, line.p2.confirmed_at, line.p2.price),
+                    "line": line,
+                    "line_value": line.value_at(t),
+                    "break_index": e.break_index,
+                    "retest_index": e.retest_index,
+                    "retest_low": e.retest_low,
+                    "target": e.target,
+                    "bar_index": t,
+                    "quote": (q.bid, q.ask, q.source),
+                },
+            )
+        ]
+
+    def exit_rule(self, position: OpenPosition, ctx: MarketContext) -> ExitSignal | None:
+        s = self._state.get(position.symbol)
+        if s is None or s.day != ctx.day or not s.closes:
+            return None
+        inputs = position.candidate.inputs
+        line: Trendline = inputs["line"]
+        t = len(s.closes) - 1
+        p: br.BreakoutRetestParams = self.params  # type: ignore[assignment]
+        reason = br.exit_decision(line, inputs["target"], s.closes[t], t, p)
+        return ExitSignal(reason) if reason else None
+
+    def on_position_closed(self, position: OpenPosition) -> None:
+        pass  # one attempt per line is enforced by the tracker
+
+
+def make_strategy(params: st.SwingTrendlineParams | br.BreakoutRetestParams) -> Strategy:
+    if isinstance(params, br.BreakoutRetestParams):
+        return BreakoutRetestStrategy(params)
+    return SwingTrendlineStrategy(params)
+
+
+def _params_hash(params: st.SwingTrendlineParams | br.BreakoutRetestParams) -> str:
     import hashlib
 
     return hashlib.sha256(params.model_dump_json().encode()).hexdigest()[:16]

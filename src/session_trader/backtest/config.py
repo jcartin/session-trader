@@ -19,6 +19,7 @@ from datetime import date, time
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from session_trader.signals.breakout_retest import BreakoutRetestParams
 from session_trader.signals.swing_trendline import SwingTrendlineParams
 
 
@@ -98,7 +99,10 @@ class BacktestConfig(_Frozen):
     starting_equity: float = Field(5000.0, gt=0)
     vendor: str = "alpaca"
     seed: int = 0
-    strategy: SwingTrendlineParams = Field(default_factory=SwingTrendlineParams)
+    # Either strategy's params; ``extra="forbid"`` on both keeps the union unambiguous.
+    strategy: SwingTrendlineParams | BreakoutRetestParams = Field(
+        default_factory=SwingTrendlineParams
+    )
     risk: RiskConfig = Field(default_factory=RiskConfig)
     execution: ExecConfig = Field(default_factory=ExecConfig)
     spread: SpreadConfig = Field(default_factory=SpreadConfig)

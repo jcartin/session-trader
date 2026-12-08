@@ -16,7 +16,9 @@ from pathlib import Path
 
 import polars as pl
 
+from session_trader.backtest.config import BacktestConfig
 from session_trader.backtest.engine import BacktestResult
+from session_trader.signals.breakout_retest import BreakoutRetestParams
 
 PRIOR_SHARE_WARN = 0.10
 MIN_TRADES = 100
@@ -78,6 +80,10 @@ def _table(title: str, counts: Counter) -> list[str]:
     return out + [""]
 
 
+def strategy_name(cfg: BacktestConfig) -> str:
+    return "breakout_retest" if isinstance(cfg.strategy, BreakoutRetestParams) else "swing_trendline"
+
+
 def render(result: BacktestResult, rid: str) -> str:
     m = metrics(result)
     cfg = result.config
@@ -85,7 +91,7 @@ def render(result: BacktestResult, rid: str) -> str:
         f"# Backtest {rid}",
         "",
         (
-            f"Strategy `swing_trendline` params `{cfg.strategy.model_dump()}`. "
+            f"Strategy `{strategy_name(cfg)}` params `{cfg.strategy.model_dump()}`. "
             f"Config hash `{cfg.config_hash()}`. Seed {cfg.seed}."
         ),
         (
