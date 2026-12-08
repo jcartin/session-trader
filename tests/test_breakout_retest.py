@@ -50,9 +50,9 @@ def ohlc(bars):
     return o, h, lo, c
 
 
-def walk(bars, **kw):
+def walk(bars, volumes=None, **kw):
     o, h, lo, c = ohlc(bars)
-    return br.run(o, h, lo, c, P.model_copy(update=kw))
+    return br.run(o, h, lo, c, P.model_copy(update=kw), volumes)
 
 
 def marks(r):
@@ -124,9 +124,10 @@ def test_scale_free():
     assert marks(a) == marks(b)
 
 
-def _drive(strat, o, h, lo, c):
+def _drive(strat, o, h, lo, c, v=None):
     """Instant fills: what the adapter decides, bar by bar."""
-    s = session("AAA", DAY, list(zip(o, h, lo, c, [1000] * len(c), strict=True)))
+    v = v or [1000] * len(c)
+    s = session("AAA", DAY, list(zip(o, h, lo, c, v, strict=True)))
     ctx = MarketContext(DAY, {"AAA": s}, SpreadModel(SpreadConfig(symbol_spread_pct={"AAA": 0.1})))
     events, pos, n = [], None, len(c)
     for t in range(n):
@@ -164,15 +165,19 @@ def test_adapter_matches_signal_core_on_fixture():
     assert got == _ref(br.run(o, h, lo, c, params)) != []
 
 
+FILTERS = {"min_stop_ticks": 5, "stop_atr_mult": 0.5, "min_break_rvol": 1.2}
+
+
 @pytest.mark.parametrize("confirm", ["rejection", "retest_high", "breakout_high"])
-def test_adapter_matches_signal_core_on_random_walks(confirm):
-    params = br.BreakoutRetestParams(bar_minutes=1, pivot_k=2, confirm=confirm)
+@pytest.mark.parametrize("filters", [{}, FILTERS])
+def test_adapter_matches_signal_core_on_random_walks(confirm, filters):
+    params = br.BreakoutRetestParams(bar_minutes=1, pivot_k=2, confirm=confirm, **filters)
     total = 0
     for seed in range(3, 15):
         df = regime_walk(seed=seed, bar_vol=0.004)
-        o, h, lo, c = (df[k].to_list() for k in ("open", "high", "low", "close"))
-        want = _ref(br.run(o, h, lo, c, params))
-        assert _drive(BreakoutRetestStrategy(params), o, h, lo, c) == want
+        o, h, lo, c, v = (df[k].to_list() for k in ("open", "high", "low", "close", "volume"))
+        want = _ref(br.run(o, h, lo, c, params, v))
+        assert _drive(BreakoutRetestStrategy(params), o, h, lo, c, v) == want
         total += len(want)
     assert total > 0, "fixtures should produce trades"
 
@@ -195,13 +200,14 @@ def test_bar_minutes_must_divide_the_session():
         br.BreakoutRetestParams(bar_minutes=7)
 
 
-def test_five_minute_bars_match_signal_core_on_aggregated_bars():
-    params = br.BreakoutRetestParams(bar_minutes=5, pivot_k=2)
+@pytest.mark.parametrize("filters", [{}, {**FILTERS, "min_break_rvol": 1.0, "rvol_window": 4}])
+def test_five_minute_bars_match_signal_core_on_aggregated_bars(filters):
+    params = br.BreakoutRetestParams(bar_minutes=5, pivot_k=2, **filters)
     total = 0
-    for seed in range(3, 15):
+    for seed in range(3, 63):
         df = regime_walk(seed=seed, bar_vol=0.006)
-        o, h, lo, c = (df[k].to_list() for k in ("open", "high", "low", "close"))
-        s = session("AAA", DAY, list(zip(o, h, lo, c, [1000] * len(c), strict=True)))
+        o, h, lo, c, v = (df[k].to_list() for k in ("open", "high", "low", "close", "volume"))
+        s = session("AAA", DAY, list(zip(o, h, lo, c, v, strict=True)))
         spread = SpreadModel(SpreadConfig(symbol_spread_pct={"AAA": 0.1}))
         ctx = MarketContext(DAY, {"AAA": s}, spread)
         strat = BreakoutRetestStrategy(params)
@@ -213,12 +219,38 @@ def test_five_minute_bars_match_signal_core_on_aggregated_bars():
         h5 = [max(h[k : k + 5]) for k in range(0, len(c), 5)]
         l5 = [min(lo[k : k + 5]) for k in range(0, len(c), 5)]
         c5 = [c[k + 4] for k in range(0, len(c), 5)]
+        v5 = [sum(v[k : k + 5]) for k in range(0, len(c), 5)]
         tracker, want = br.RetestTracker(params), []
         piv = find_pivots(h5, l5, 2)
         for t in range(len(c5)):
-            e = tracker.step(t, h5, l5, c5, [p for p in piv if p.confirmed_at <= t])
+            e = tracker.step(t, h5, l5, c5, [p for p in piv if p.confirmed_at <= t], v5)
             if e is not None:
                 want.append((t, e.stop))
         assert got == want
         total += len(want)
     assert total > 0
+
+
+def test_min_stop_ticks_widens_the_stop_and_moves_the_target():
+    e = next(x for x in walk(BARS, min_stop_ticks=30).events if x.kind == "entry")
+    assert e.stop == pytest.approx(10.03)
+    assert e.target == pytest.approx(10.33 + 2 * 0.30)
+
+
+def test_atr_floor_on_the_stop():
+    _, h, lo, c = ohlc(BARS)
+    atr = br.average_true_range(h, lo, c, 13, 5)
+    e = next(x for x in walk(BARS, stop_atr_mult=2.0, atr_window=5).events if x.kind == "entry")
+    assert 10.33 - e.stop >= 2.0 * atr - 1e-9
+    assert e.stop < 10.09
+
+
+def test_break_needs_relative_volume_when_asked():
+    flat = [1000] * len(BARS)
+    assert not walk(BARS, flat, min_break_rvol=1.5, rvol_window=5).events
+    loud = list(flat)
+    loud[11] = 3000
+    r = walk(BARS, loud, min_break_rvol=1.5, rvol_window=5)
+    assert ("entry", 13) in marks(r)
+    with pytest.raises(ValueError):
+        walk(BARS, None, min_break_rvol=1.5)

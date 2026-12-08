@@ -330,8 +330,9 @@ How slice A approximates what it does not have yet:
 `scripts/backtest/sweep.py` is a first, fixed-split version of section 8:
 it runs a parameter grid on a tuning window, runs the best few by expectancy
 in R (and the defaults) once on a later test window, and reports the number
-of combinations tried. `--strategy` picks the grid (`swing_trendline` or
-`breakout_retest`); the test rows also list the exit reasons. The full rolling walk-forward and the deflation factor
+of combinations tried. `--strategy` picks the grid (`swing_trendline`,
+`breakout_retest`, or `breakout_retest_filters`, the second
+`breakout_retest` grid over stop floors and the volume filter); the test rows also list the exit reasons. The full rolling walk-forward and the deflation factor
 come with slice B.
 
 Slice B: steps 6 to 9, the point-in-time universe of section 7 including

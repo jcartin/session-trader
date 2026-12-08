@@ -71,10 +71,11 @@ class Strategy(Protocol):
 class _SymbolState:
     day: date
     bucket: int | None = None  # index of the bar being built (bar_minutes > 1)
-    acc: list[float] | None = None  # high, low, close of that bar so far
+    acc: list[float] | None = None  # high, low, close, volume of that bar so far
     highs: list[float] = field(default_factory=list)
     lows: list[float] = field(default_factory=list)
     closes: list[float] = field(default_factory=list)
+    volumes: list[float] = field(default_factory=list)
     last_ts: datetime | None = None
     known: list[Pivot] = field(default_factory=list)
     last_line_key: tuple[int, int] | None = None
@@ -111,7 +112,7 @@ class SwingTrendlineStrategy:
         s.last_ts = b.ts
         m = self.params.bar_minutes
         if m == 1:
-            self._append(s, b.high, b.low, b.close)
+            self._append(s, b.high, b.low, b.close, b.volume)
             return s, True
         et = b.ts.astimezone(ET)
         minute = (et.hour * 60 + et.minute) - (9 * 60 + 30)
@@ -122,17 +123,20 @@ class SwingTrendlineStrategy:
             completed = True
             s.acc = None
         if s.acc is None:
-            s.bucket, s.acc = bucket, [b.high, b.low, b.close]
+            s.bucket, s.acc = bucket, [b.high, b.low, b.close, b.volume]
         else:
-            s.acc = [max(s.acc[0], b.high), min(s.acc[1], b.low), b.close]
+            s.acc = [max(s.acc[0], b.high), min(s.acc[1], b.low), b.close, s.acc[3] + b.volume]
         if offset == m - 1:
             self._append(s, *s.acc)
             s.acc = None
             completed = True
         return (s if s.closes else None), completed
 
-    def _append(self, s: _SymbolState, high: float, low: float, close: float) -> None:
+    def _append(
+        self, s: _SymbolState, high: float, low: float, close: float, volume: float
+    ) -> None:
         s.highs.append(high)
+        s.volumes.append(volume)
         s.lows.append(low)
         s.closes.append(close)
         t = len(s.closes) - 1
@@ -228,7 +232,7 @@ class BreakoutRetestStrategy(SwingTrendlineStrategy):
         if s.tracker is None:
             s.tracker = br.RetestTracker(p)
         t = len(s.closes) - 1
-        e = s.tracker.step(t, s.highs, s.lows, s.closes, s.known)
+        e = s.tracker.step(t, s.highs, s.lows, s.closes, s.known, s.volumes)
         if e is None:
             return []
         q = ctx.quote(symbol)

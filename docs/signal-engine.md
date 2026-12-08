@@ -1,6 +1,6 @@
 # Signal Engine Design
 
-Status: draft v0.5, 2026-12-08
+Status: draft v0.6, 2026-12-08
 Companion to `design.md` sections 3, 5.3, 5.4 and 5.7; `backtester.md` sections 1 and 2; `data-layer.md` sections 2 and 5.
 
 The signal engine turns market data into ranked trade candidates. It never
@@ -461,6 +461,11 @@ and on 5-minute bars. Long only.
 | `stop_buffer_pct` | 0.002 | 0.0 to 0.05 |
 | `target_r` | 2.0 | above 0 to 10 |
 | `bar_minutes` | 5 | divisors of 390 up to 15 |
+| `min_stop_ticks` | 0 (off) | 0 to 100 |
+| `stop_atr_mult` | 0.0 (off) | 0.0 to 5.0 |
+| `atr_window` | 14 | 2 to 100 |
+| `min_break_rvol` | 0.0 (off) | 0.0 to 10.0 |
+| `rvol_window` | 12 | 2 to 100 |
 
 Defaults are uncalibrated starting points. Bars, pivots and `bar_minutes`
 work as in section 7.5.
@@ -474,7 +479,11 @@ breaks it is never used again, whether or not a trade follows.
 **Break** at bar `t`: `close[t-1] <= line(t-1)` (the first close above, so a
 line that becomes known with price already above it is not a break),
 `close[t] >= line(t) * (1 + break_pct)`, and the close in the top
-`1 - break_close_pos` of the bar's range. The line is frozen at the break.
+`1 - break_close_pos` of the bar's range. With `min_break_rvol > 0`, the
+break bar's volume must also be at least `min_break_rvol` times the mean
+volume of the `rvol_window` bars before it in the session; a break that
+fails only this test leaves the line available. The line is frozen at the
+break.
 
 **Retest.** Within `retest_bars` bars after the break, a bar whose low is at
 or below `line * (1 + retest_tol_pct)`. The setup fails on any close below
@@ -487,7 +496,12 @@ above the retest bar's high; `breakout_high`, a later bar closes above the
 break bar's high.
 
 Entry at the confirming close. Stop: the lowest low from the retest bar to the
-confirming bar, less `stop_buffer_pct`, rounded down to the tick. Target:
+confirming bar, less `stop_buffer_pct`, moved lower if needed so the
+entry-to-stop distance is at least `min_stop_ticks` ticks and `stop_atr_mult`
+times the mean true range of the last `atr_window` bars; rounded down to the
+tick. The floors exist because on $1 to $5 names a retest stop is often only
+3 to 5 cents away, so a one-cent slip through it costs a quarter of R (the
+first sweep's stops realized -1.26R). Target:
 entry plus `target_r` times the entry-to-stop distance.
 
 Exit, checked in order each bar: `stop`, `target` (close at or above the
@@ -575,10 +589,12 @@ hash. Parameters never change mid-session.
 | breakout_retest fixture | A hand-built session breaks a falling line, retests it and confirms: one entry at the expected bar, stop and target, exit at the target; each confirmation variant enters on its own bar. |
 | breakout_retest failures | No retest in time, a close back under the line, a wick-only break, a short line, or a missing third touch: no entry. |
 | breakout_retest no look-ahead | Running on bars truncated at `t` gives the same break, retest and entry marks before `t`. |
+| breakout_retest filters | `min_stop_ticks` and `stop_atr_mult` widen the stop and move the target with it; with `min_break_rvol` a break on flat volume is ignored and a loud one is taken. |
 | breakout_retest adapter parity | The backtester adapter and `run` make identical trades on the same 1-minute bars, and identical entries on 5-minute bars. |
 
 ## 10. Changelog
 
+- v0.6: `breakout_retest` 0.2.0 adds stop-distance floors (`min_stop_ticks`, `stop_atr_mult`) and a breakout relative-volume filter (`min_break_rvol`), all off by default.
 - v0.5: `breakout_retest` 0.1.0 added (section 7.6) with its signal core, adapter and tests.
 - v0.4: `swing_trendline` 0.2.0 adds `bar_minutes` (5-minute bars built from 1-minute bars in the backtester).
 - v0.3: `swing_trendline` wired as a `Strategy` for the backtester; its confidence mapping added to section 5.

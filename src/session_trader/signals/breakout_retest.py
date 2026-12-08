@@ -17,7 +17,9 @@ Line
 Break
   The first close above the line: ``close[t-1] <= line(t-1)``,
   ``close[t] >= line(t) * (1 + break_pct)``, and the close sits in the top
-  ``1 - break_close_pos`` of the bar's range. The line is frozen at the break.
+  ``1 - break_close_pos`` of the bar's range, and (if ``min_break_rvol > 0``)
+  the bar's volume at least ``min_break_rvol`` times the mean of the
+  ``rvol_window`` bars before it in the session. The line is frozen at the break.
 
 Retest (within ``retest_bars`` bars after the break)
   A bar whose low comes within ``retest_tol_pct`` of the frozen line (or
@@ -32,7 +34,9 @@ Confirmation (``confirm``)
   - ``breakout_high``: a bar after the retest closes above the break bar's high.
 
 Entry at the confirming close. Stop: retest low less ``stop_buffer_pct``,
-rounded down to the tick. Target: entry + ``target_r`` times the risk.
+moved further down if needed so the entry-to-stop distance is at least
+``min_stop_ticks`` ticks and ``stop_atr_mult`` times the average true range
+of the last ``atr_window`` bars; rounded down to the tick. Target: entry + ``target_r`` times the risk.
 
 Exit (when long), checked in this order
   1. ``stop``: the bar trades at or below the stop.
@@ -54,7 +58,7 @@ from session_trader.signals.swing import Pivot, find_pivots
 from session_trader.signals.trendline import Trendline, resistance_line
 
 NAME = "breakout_retest"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 TICK = 0.01
 
 Confirm = Literal["rejection", "retest_high", "breakout_high"]
@@ -79,6 +83,12 @@ class BreakoutRetestParams(BaseModel, frozen=True):
     confirm_bars: int = Field(5, ge=1, le=30)
     stop_buffer_pct: float = Field(0.002, ge=0.0, le=0.05)
     target_r: float = Field(2.0, gt=0.0, le=10.0)
+    # 0.2.0: floors on the stop distance and a breakout volume filter (0 = off)
+    min_stop_ticks: int = Field(0, ge=0, le=100)
+    stop_atr_mult: float = Field(0.0, ge=0.0, le=5.0)
+    atr_window: int = Field(14, ge=2, le=100)
+    min_break_rvol: float = Field(0.0, ge=0.0, le=10.0)
+    rvol_window: int = Field(12, ge=2, le=100)
     bar_minutes: int = Field(5, ge=1, le=15)
 
     @field_validator("bar_minutes")
@@ -112,6 +122,27 @@ def qualifies(line: Trendline, known: Sequence[Pivot], p: BreakoutRetestParams) 
             if lv > 0 and abs(q.price - lv) / lv <= p.touch_tol_pct:
                 return True
     return False
+
+
+def average_true_range(
+    highs: Sequence[float], lows: Sequence[float], closes: Sequence[float], t: int, window: int
+) -> float | None:
+    """Mean true range of the ``window`` bars ending at ``t`` (session only)."""
+    if t - window < 0:
+        return None
+    trs = [
+        max(highs[j], closes[j - 1]) - min(lows[j], closes[j - 1])
+        for j in range(t - window + 1, t + 1)
+    ]
+    return sum(trs) / window
+
+
+def relative_volume(volumes: Sequence[float], t: int, window: int) -> float | None:
+    """Volume of bar ``t`` over the mean of the ``window`` bars before it."""
+    if t - window < 0:
+        return None
+    base = sum(volumes[t - window : t]) / window
+    return volumes[t] / base if base > 0 else None
 
 
 def _close_pos(high: float, low: float, close: float) -> float:
@@ -155,8 +186,11 @@ class RetestTracker:
         lows: Sequence[float],
         closes: Sequence[float],
         known: Sequence[Pivot],
+        volumes: Sequence[float] | None = None,
     ) -> Entry | None:
         p = self.params
+        if p.min_break_rvol > 0 and volumes is None:
+            raise ValueError("min_break_rvol needs bar volumes")
         if t < p.warmup_bars() - 1:
             return None
         h, lo, c = highs[t], lows[t], closes[t]
@@ -174,7 +208,7 @@ class RetestTracker:
                 if lo <= lv * (1 + p.retest_tol_pct):
                     s.retest_index, s.retest_high, s.retest_low = t, h, lo
                     if p.confirm == "rejection" and c > lv and _close_pos(h, lo, c) >= 0.5:
-                        return self._enter(t, c)
+                        return self._enter(t, highs, lows, closes)
                     if p.confirm == "rejection":
                         self.setup = None  # the retest bar is the only chance
                 return None
@@ -185,7 +219,7 @@ class RetestTracker:
             s.retest_low = min(s.retest_low, lo)
             trigger = s.retest_high if p.confirm == "retest_high" else s.break_high
             if c > trigger:
-                return self._enter(t, c)
+                return self._enter(t, highs, lows, closes)
             return None
 
         line = resistance_line(known)
@@ -197,18 +231,34 @@ class RetestTracker:
         if lv <= 0 or closes[t - 1] > prev:
             return None
         if c >= lv * (1 + p.break_pct) and _close_pos(h, lo, c) >= p.break_close_pos:
+            if p.min_break_rvol > 0:
+                assert volumes is not None
+                rv = relative_volume(volumes, t, p.rvol_window)
+                if rv is None or rv < p.min_break_rvol:
+                    return None  # the line stays available for a later, stronger break
             self.used.add(line_key(line))
             self.setup = Setup(line, t, h)
         return None
 
-    def _enter(self, t: int, close: float) -> Entry | None:
+    def _enter(
+        self, t: int, highs: Sequence[float], lows: Sequence[float], closes: Sequence[float]
+    ) -> Entry | None:
+        p = self.params
         s = self.setup
         self.setup = None
         assert s is not None and s.retest_index is not None and s.retest_low is not None
-        stop = _round_down(s.retest_low * (1 - self.params.stop_buffer_pct))
-        if stop >= close:
+        close = closes[t]
+        dist = close - s.retest_low * (1 - p.stop_buffer_pct)
+        dist = max(dist, p.min_stop_ticks * TICK)
+        if p.stop_atr_mult > 0:
+            atr = average_true_range(highs, lows, closes, t, p.atr_window)
+            if atr is None:
+                return None
+            dist = max(dist, p.stop_atr_mult * atr)
+        stop = _round_down(close - dist)
+        if stop >= close or stop <= 0:
             return None
-        target = close + self.params.target_r * (close - stop)
+        target = close + p.target_r * (close - stop)
         return Entry(t, close, stop, target, s.line, s.break_index, s.retest_index, s.retest_low)
 
 
@@ -265,6 +315,7 @@ def run(
     lows: Sequence[float],
     closes: Sequence[float],
     params: BreakoutRetestParams | None = None,
+    volumes: Sequence[float] | None = None,
 ) -> RetestRun:
     """Walk the bars in order and emit break, retest, entry and exit marks.
 
@@ -304,7 +355,7 @@ def run(
 
         before = tracker.setup
         retested = before.retest_index if before else None
-        entry = tracker.step(t, highs, lows, closes, known)
+        entry = tracker.step(t, highs, lows, closes, known, volumes)
         s = tracker.setup
         if s is not None and s is not before:
             out.events.append(RetestEvent(t, "break", closes[t], "break"))

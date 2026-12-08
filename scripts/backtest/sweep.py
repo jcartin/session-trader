@@ -51,8 +51,21 @@ GRIDS = {
         "target_r": [1.5, 2.5],
         "retest_tol_pct": [0.003, 0.01],
     },
+    # second round (0.2.0): stop-distance floors and a breakout volume filter
+    "breakout_retest_filters": {
+        "confirm": ["retest_high", "breakout_high"],
+        "bar_minutes": [1, 5],
+        "target_r": [1.5, 2.5],
+        "min_stop_ticks": [0, 5, 10],
+        "stop_atr_mult": [0.0, 1.0],
+        "min_break_rvol": [0.0, 1.5, 2.0],
+    },
 }
-PARAMS = {"swing_trendline": SwingTrendlineParams, "breakout_retest": BreakoutRetestParams}
+PARAMS = {
+    "swing_trendline": SwingTrendlineParams,
+    "breakout_retest": BreakoutRetestParams,
+    "breakout_retest_filters": BreakoutRetestParams,
+}
 MIN_TUNE_TRADES = 30
 KEEP = 3
 
@@ -108,7 +121,8 @@ def header(keys: list[str]) -> str:
 def main() -> None:
     global _SESSIONS
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--strategy", choices=sorted(GRIDS), default="swing_trendline")
+    ap.add_argument("--strategy", choices=sorted(GRIDS), default="swing_trendline",
+                    help="which grid to sweep; breakout_retest_filters is breakout_retest's second grid")
     ap.add_argument("--store", type=Path, default=Path("data"))
     ap.add_argument("--tune", type=window, required=True)
     ap.add_argument("--test", type=window, required=True)
