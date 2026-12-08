@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Protocol
 
 from session_trader.backtest.context import MarketContext
+from session_trader.backtest.data import ET
 from session_trader.backtest.spread import round_down
 from session_trader.signals import swing_trendline as st
 from session_trader.signals.swing import Pivot, pivots_at
@@ -67,6 +68,8 @@ class Strategy(Protocol):
 @dataclass(slots=True)
 class _SymbolState:
     day: date
+    bucket: int | None = None  # index of the bar being built (bar_minutes > 1)
+    acc: list[float] | None = None  # high, low, close of that bar so far
     highs: list[float] = field(default_factory=list)
     lows: list[float] = field(default_factory=list)
     closes: list[float] = field(default_factory=list)
@@ -87,27 +90,56 @@ class SwingTrendlineStrategy:
     def warmup_bars(self) -> int:
         return max(2 * self.params.pivot_k + 1, self.params.vol_window + 1)
 
-    def _update(self, ctx: MarketContext, symbol: str) -> _SymbolState | None:
+    def _update(self, ctx: MarketContext, symbol: str) -> tuple[_SymbolState | None, bool]:
+        """Fold the newest 1-minute bar in. Returns the state and whether a
+        ``bar_minutes`` bar completed with it (always True for 1-minute bars).
+
+        A multi-minute bar is complete when its last minute arrives, or, if that
+        minute never prints, when the first minute of a later bar arrives. Bar
+        ``k`` covers minutes ``09:30 + k * bar_minutes`` onward.
+        """
         s = self._state.get(symbol)
         if s is None or s.day != ctx.day:
             s = self._state[symbol] = _SymbolState(ctx.day)
         last = ctx.bars(symbol, 1)
         if not last or last[0].ts == s.last_ts:
-            return s if s.closes else None
+            return (s if s.closes else None), False
         b = last[0]
         s.last_ts = b.ts
-        s.highs.append(b.high)
-        s.lows.append(b.low)
-        s.closes.append(b.close)
+        m = self.params.bar_minutes
+        if m == 1:
+            self._append(s, b.high, b.low, b.close)
+            return s, True
+        et = b.ts.astimezone(ET)
+        minute = (et.hour * 60 + et.minute) - (9 * 60 + 30)
+        bucket, offset = divmod(minute, m)
+        completed = False
+        if s.acc is not None and bucket != s.bucket:
+            self._append(s, *s.acc)
+            completed = True
+            s.acc = None
+        if s.acc is None:
+            s.bucket, s.acc = bucket, [b.high, b.low, b.close]
+        else:
+            s.acc = [max(s.acc[0], b.high), min(s.acc[1], b.low), b.close]
+        if offset == m - 1:
+            self._append(s, *s.acc)
+            s.acc = None
+            completed = True
+        return (s if s.closes else None), completed
+
+    def _append(self, s: _SymbolState, high: float, low: float, close: float) -> None:
+        s.highs.append(high)
+        s.lows.append(low)
+        s.closes.append(close)
         t = len(s.closes) - 1
         s.known.extend(pivots_at(s.highs, s.lows, t - self.params.pivot_k, self.params.pivot_k))
-        return s
 
     def on_bar(self, ctx: MarketContext) -> list[Candidate]:
         symbol = ctx.symbol
         assert symbol is not None
-        s = self._update(ctx, symbol)
-        if s is None or len(s.closes) < self.warmup_bars():
+        s, completed = self._update(ctx, symbol)
+        if s is None or not completed or len(s.closes) < self.warmup_bars():
             return []
         p = self.params
         t = len(s.closes) - 1

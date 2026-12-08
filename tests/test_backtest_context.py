@@ -11,6 +11,8 @@ from session_trader.backtest.engine import run_backtest
 from session_trader.backtest.spread import SpreadModel
 from session_trader.backtest.strategy import OpenPosition, SwingTrendlineStrategy
 from session_trader.signals import swing_trendline as st
+from session_trader.signals.swing import find_pivots
+from session_trader.signals.trendline import support_line, trend_strength
 from session_trader.synthetic import regime_walk
 
 DAY = date(2026, 9, 14)
@@ -120,3 +122,76 @@ def test_adapter_matches_signal_core(seed):
     warm = strat.warmup_bars() - 1
     first = next(i for i, e in enumerate(want) if e[0] == "entry" and e[1] >= warm)
     assert events == want[first:]
+
+
+SEEDS_5M = [7, 11, 19]
+
+
+def drive(strat, s, ctx):
+    """Feed every bar; return (5-minute index, stop) of each candidate."""
+    out = []
+    for t in range(len(s)):
+        ctx.advance(s.ts[t] + timedelta(minutes=1))
+        ctx.symbol = "AAA"
+        for c in strat.on_bar(ctx):
+            out.append((c.inputs["bar_index"], c.stop_price))
+    return out
+
+
+def aggregate(o, h, lo, c, m):
+    out = ([], [], [], [])
+    for k in range(0, len(c), m):
+        out[0].append(o[k])
+        out[1].append(max(h[k : k + m]))
+        out[2].append(min(lo[k : k + m]))
+        out[3].append(c[k + m - 1])
+    return out
+
+
+@pytest.mark.parametrize("seed", SEEDS_5M)
+def test_five_minute_bars_match_signal_core_on_aggregated_bars(seed):
+    df = regime_walk(seed=seed, bar_vol=0.006)
+    o, h, lo, c = (df[k].to_list() for k in ("open", "high", "low", "close"))
+    s = session("AAA", DAY, list(zip(o, h, lo, c, [1000] * len(c), strict=True)))
+    params = st.SwingTrendlineParams(bar_minutes=5, pivot_k=2, vol_window=12)
+    ctx = MarketContext(DAY, {"AAA": s}, SpreadModel(SpreadConfig(symbol_spread_pct={"AAA": 0.1})))
+    strat = SwingTrendlineStrategy(params)
+    got = drive(strat, s, ctx)
+    # Flat throughout (no position is ever opened), so every bar that passes the
+    # entry rule with no previous line to skip is a candidate in both paths.
+    _, h5, l5, c5 = aggregate(o, h, lo, c, 5)
+    pivots = find_pivots(h5, l5, 2)
+    want = []
+    for t in range(len(c5)):
+        if t < strat.warmup_bars() - 1:
+            continue
+        known = [p for p in pivots if p.confirmed_at <= t]
+        line = support_line(known)
+        stg = trend_strength(line, c5, t, 12) if line else None
+        stop = st.entry_decision(line, stg, c5[t], t, None, params)
+        if stop is not None:
+            want.append((t, stop))
+    assert want, "fixture should produce entries"
+    assert got == want
+
+
+def test_five_minute_bar_completes_when_its_last_minute_is_missing():
+    rows = [(2.0, 2.01, 1.99, 2.0, 100)] * 12
+    s = session("AAA", DAY, rows)
+    for k in ("ts", "open", "high", "low", "close", "volume", "flagged"):
+        del getattr(s, k)[4]  # 09:34, the last minute of the first 5-minute bar
+    ctx = MarketContext(DAY, {"AAA": s}, SPREAD)
+    strat = SwingTrendlineStrategy(st.SwingTrendlineParams(bar_minutes=5))
+    sizes = []
+    for t in range(len(s)):
+        ctx.advance(s.ts[t] + timedelta(minutes=1))
+        ctx.symbol = "AAA"
+        strat.on_bar(ctx)
+        sizes.append(len(strat._state["AAA"].closes))
+    # first bar closes when 09:35 arrives (index 4 after the deletion), second at 09:39
+    assert sizes[3] == 0 and sizes[4] == 1 and sizes[8] == 2
+
+
+def test_bar_minutes_must_divide_the_session():
+    with pytest.raises(ValueError):
+        st.SwingTrendlineParams(bar_minutes=7)

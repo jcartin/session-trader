@@ -1,6 +1,6 @@
 # Signal Engine Design
 
-Status: draft v0.3, 2026-12-07
+Status: draft v0.4, 2026-12-08
 Companion to `design.md` sections 3, 5.3, 5.4 and 5.7; `backtester.md` sections 1 and 2; `data-layer.md` sections 2 and 5.
 
 The signal engine turns market data into ranked trade candidates. It never
@@ -366,8 +366,18 @@ A test drives both over the same bars and requires identical trades.
 | `min_strength` | 0.05 | 0.0 to 5.0 |
 | `max_entry_distance_pct` | 0.02 | above 0 to 0.2 |
 | `stop_buffer_pct` | 0.003 | 0.0 to 0.05 |
+| `bar_minutes` | 1 | divisors of 390 up to 15 |
 
 Defaults are uncalibrated starting points; the backtester sets them.
+
+`bar_minutes` sets the bar length the rules run on; `pivot_k` and
+`vol_window` count bars of that length. `run` takes bars of that length as
+given. The backtester's adapter builds them from completed 1-minute bars: bar
+`k` covers the minutes from `09:30 + k * bar_minutes`, and it completes when
+its last minute prints or, if that minute is missing, when a later minute
+does. Decisions happen only when a bar completes; fills, stops and the exit
+ladder still work on 1-minute bars. Version 0.2.0 adds this parameter; with
+the default of 1 the behavior is unchanged.
 
 **Swing pivots.** A swing low at bar `i` has a low strictly below the `pivot_k`
 bars before it and at or below the `pivot_k` bars after it (so a run of equal
@@ -481,6 +491,7 @@ hash. Parameters never change mid-session.
 
 ## 10. Changelog
 
+- v0.4: `swing_trendline` 0.2.0 adds `bar_minutes` (5-minute bars built from 1-minute bars in the backtester).
 - v0.3: `swing_trendline` wired as a `Strategy` for the backtester; its confidence mapping added to section 5.
 - v0.2: `swing_trendline` added (section 7.5) with its signal core, tests and a local chart.
 - v0.1: initial design.
