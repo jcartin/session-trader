@@ -30,13 +30,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from session_trader.signals.swing import Pivot, find_pivots
 from session_trader.signals.trendline import Trendline, support_line, trend_strength
 
 NAME = "swing_trendline"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 TICK = 0.01
 
 ExitReason = Literal["stop", "structure_break", "close_through", "end_of_data"]
@@ -52,6 +52,16 @@ class SwingTrendlineParams(BaseModel, frozen=True):
     min_strength: float = Field(0.05, ge=0.0, le=5.0)
     max_entry_distance_pct: float = Field(0.02, gt=0.0, le=0.2)
     stop_buffer_pct: float = Field(0.003, ge=0.0, le=0.05)
+    # Bar length the rules run on. ``run`` takes bars of that length as given;
+    # the backtester's adapter builds them from completed 1-minute bars.
+    bar_minutes: int = Field(1, ge=1, le=15)
+
+    @field_validator("bar_minutes")
+    @classmethod
+    def _divides_session(cls, v: int) -> int:
+        if 390 % v:
+            raise ValueError("bar_minutes must divide the 390-minute session")
+        return v
 
 
 @dataclass(frozen=True, slots=True)

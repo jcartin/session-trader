@@ -121,6 +121,22 @@ class MarketData:
         return cls(by_day, adv, days)
 
 
+def load_sessions(
+    root: Path,
+    symbols: Iterable[str],
+    start: date,
+    end: date,
+    vendor: str = "alpaca",
+    lookback_days: int = 40,
+) -> list[SessionBars]:
+    """Sessions from ``start - lookback_days`` to ``end`` for every symbol."""
+    sessions: list[SessionBars] = []
+    for sym in symbols:
+        df = read_minute_bars(root, sym, start - timedelta(days=lookback_days), end, vendor)
+        sessions.extend(sessions_from_frame(df, sym.upper()))
+    return sessions
+
+
 def load_market_data(
     root: Path,
     symbols: Iterable[str],
@@ -130,8 +146,6 @@ def load_market_data(
     lookback_days: int = 40,
 ) -> MarketData:
     """Load bars for ``start`` to ``end`` plus a lookback used only for ``adv20``."""
-    sessions: list[SessionBars] = []
-    for sym in symbols:
-        df = read_minute_bars(root, sym, start - timedelta(days=lookback_days), end, vendor)
-        sessions.extend(sessions_from_frame(df, sym.upper()))
-    return MarketData.from_sessions(sessions, start, end)
+    return MarketData.from_sessions(
+        load_sessions(root, symbols, start, end, vendor, lookback_days), start, end
+    )

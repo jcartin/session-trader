@@ -1,6 +1,6 @@
 # Backtester Design
 
-Status: draft v0.3, 2026-12-07; slice A implemented (section 12). Companion to `design.md` sections 3, 5 and 7, and `simulation-mode.md`.
+Status: draft v0.4, 2026-12-08; slice A implemented (section 12). Companion to `design.md` sections 3, 5 and 7, and `simulation-mode.md`.
 
 The backtester exists to answer one question honestly: would this strategy,
 run through this risk manager, against these fills, have had positive
@@ -327,10 +327,18 @@ How slice A approximates what it does not have yet:
 - **Determinism**: slice A draws no random numbers; the seed is recorded
   for the steps that will.
 
+`scripts/backtest/sweep.py` is a first, fixed-split version of section 8:
+it runs a parameter grid on a tuning window, runs the best few by expectancy
+in R (and the defaults) once on a later test window, and reports the number
+of combinations tried. The full rolling walk-forward and the deflation factor
+come with slice B.
+
 Slice B: steps 6 to 9, the point-in-time universe of section 7 including
 delisted names (`phase0-results.md` Q4), and the walk-forward harness.
 
 ## 13. Changelog
+
+- v0.4: fixed-split parameter sweep script (section 12).
 
 - v0.3: slice A implemented (section 12); stop gap measured from the lower of
   the stop and the open, floored at the low minus a tick.

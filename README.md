@@ -72,5 +72,13 @@ needs about 20 earlier sessions in the store for the ADV input. See
 `docs/backtester.md` section 12 for what this first slice models and what it
 does not yet.
 
+To tune on one window and judge on a later one:
+
+```bash
+python scripts/backtest/sweep.py --store data --tune 2026-09-02:2026-10-30 \
+    --test 2026-11-02:2026-12-05 --universe data/phase0/q2_universe.csv --top 20 \
+    --spreads data/phase0/q3_microstructure.csv --out runs
+```
+
 Status: design phase plus the phase 0 measurement script, the swing
 trendline signal core, the Alpaca minute-bar store and backtester slice A. See `docs/design.md` section 10 for the roadmap.
