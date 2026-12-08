@@ -114,3 +114,62 @@ def session_dates(df: pl.DataFrame) -> list[date]:
         return []
     s = df.select(pl.col("ts").dt.convert_time_zone("America/New_York").dt.date().unique())
     return sorted(s.to_series().to_list())
+
+
+# Daily bars: one file per symbol, split-adjusted (docs/data-layer.md section 1.1).
+DAILY_ADJUSTMENT = "split"
+
+
+def _daily_path(root: Path, vendor: str, symbol: str) -> Path:
+    d = _symbol_dir(root, vendor, symbol).parent.parent / f"bars_1d_{DAILY_ADJUSTMENT}"
+    return d / f"{symbol.upper()}.parquet"
+
+
+def write_daily_bars(df: pl.DataFrame, root: Path) -> list[Path]:
+    """Merge daily bars into ``raw/<vendor>/bars_1d_split/<SYMBOL>.parquet``.
+
+    A re-fetch replaces overlapping rows: split adjustment is applied as of
+    the fetch, so after a new split every earlier row changes and the newest
+    fetch must win.
+    """
+    if df.is_empty():
+        return []
+    df = conform(df)
+    written = []
+    for (vendor, symbol), part in df.group_by(["vendor", "symbol"]):
+        path = _daily_path(root, vendor, symbol)
+        if path.exists():
+            old = pl.read_parquet(path)
+            old = old.filter(~pl.col("ts").is_in(part["ts"].implode()))
+            if not old.is_empty() and not part.is_empty():
+                # a fresh fetch that starts later than the file would mix
+                # adjustment bases; keep only old rows before the new range
+                old = old.filter(pl.col("ts") < part["ts"].min())
+            part = pl.concat([old, part])
+        part = part.unique(subset=["symbol", "ts"], keep="last").sort("ts")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".parquet.tmp")
+        part.write_parquet(tmp)
+        tmp.replace(path)
+        written.append(path)
+    return sorted(written)
+
+
+def read_daily_bars(
+    root: Path,
+    symbol: str,
+    start: date | None = None,
+    end: date | None = None,
+    vendor: str = "alpaca",
+) -> pl.DataFrame:
+    """Split-adjusted daily bars for ET dates ``start`` to ``end`` inclusive."""
+    path = _daily_path(root, vendor, symbol)
+    if not path.exists():
+        return pl.DataFrame(schema=MINUTE_SCHEMA)
+    df = pl.read_parquet(path).sort("ts")
+    d = pl.col("ts").dt.convert_time_zone("America/New_York").dt.date()
+    if start is not None:
+        df = df.filter(d >= start)
+    if end is not None:
+        df = df.filter(d <= end)
+    return df

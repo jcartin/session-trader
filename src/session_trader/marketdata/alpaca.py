@@ -114,3 +114,29 @@ class AlpacaBars:
             feed=self.feed,
         )
         return bars_to_frame(self._client.get_stock_bars(req).data)
+
+    def daily_bars(
+        self, symbols: list[str], start: date, end: date, adjustment: str = "split"
+    ) -> pl.DataFrame:
+        """Daily bars, split-adjusted by default (see ``store.DAILY_ADJUSTMENT``).
+
+        Higher-timeframe trendlines span years, and $1 to $5 names reverse
+        split often, so unadjusted daily history would put cliffs in every
+        monthly chart. Minute bars stay raw.
+        """
+        from alpaca.data.enums import Adjustment
+        from alpaca.data.requests import StockBarsRequest
+        from alpaca.data.timeframe import TimeFrame
+
+        t0, t1 = session_window(start, end)
+        if t1 <= t0:
+            return bars_to_frame({})
+        req = StockBarsRequest(
+            symbol_or_symbols=symbols,
+            timeframe=TimeFrame.Day,
+            start=t0,
+            end=t1,
+            adjustment=Adjustment(adjustment),
+            feed=self.feed,
+        )
+        return bars_to_frame(self._client.get_stock_bars(req).data)
