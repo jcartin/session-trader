@@ -1,6 +1,6 @@
 # Signal Engine Design
 
-Status: draft v0.4, 2026-12-08
+Status: draft v0.5, 2026-12-08
 Companion to `design.md` sections 3, 5.3, 5.4 and 5.7; `backtester.md` sections 1 and 2; `data-layer.md` sections 2 and 5.
 
 The signal engine turns market data into ranked trade candidates. It never
@@ -428,6 +428,86 @@ swing pivots, the support line (solid where it was known, dashed where drawn
 back to its first pivot), entry and exit marks, the strength panel and a trade
 table. It is for the operator only (`design.md` C15).
 
+### 7.6 `breakout_retest` (trendline breakout and retest)
+
+Idea: a falling line through lower swing highs caps price. When a bar closes
+through it with strength, the old resistance should act as support. Rather
+than buying the break, wait for price to come back to the line, hold it and
+turn up, then enter with the stop just under the retest. This is the common
+discretionary "break and retest" pattern; waiting for the retest is meant to
+avoid the churn that `swing_trendline` showed on close-through exits.
+
+Status: signal core in `src/session_trader/signals/breakout_retest.py`
+(`RetestTracker`, `exit_decision`, `run`), wired as a `Strategy` in
+`src/session_trader/backtest/strategy.py` (`BreakoutRetestStrategy`, which
+reuses the `swing_trendline` adapter's bar building and incremental pivots).
+`BacktestConfig.strategy` takes either strategy's parameters. Tests drive the
+adapter and `run` over the same bars and require identical trades, on 1-minute
+and on 5-minute bars. Long only.
+
+| Parameter | Default | Range |
+|---|---|---|
+| `pivot_k` | 3 | 1 to 20 |
+| `min_line_bars` | 6 | 1 to 390 |
+| `min_touches` | 2 | 2 or 3 |
+| `touch_tol_pct` | 0.005 | 0.0 to 0.05 |
+| `break_pct` | 0.002 | 0.0 to 0.05 |
+| `break_close_pos` | 0.5 | 0.0 to 1.0 |
+| `retest_bars` | 10 | 1 to 60 |
+| `retest_tol_pct` | 0.003 | 0.0 to 0.05 |
+| `fail_tol_pct` | 0.003 | 0.0 to 0.05 |
+| `confirm` | `retest_high` | `rejection`, `retest_high`, `breakout_high` |
+| `confirm_bars` | 5 | 1 to 30 |
+| `stop_buffer_pct` | 0.002 | 0.0 to 0.05 |
+| `target_r` | 2.0 | above 0 to 10 |
+| `bar_minutes` | 5 | divisors of 390 up to 15 |
+
+Defaults are uncalibrated starting points. Bars, pivots and `bar_minutes`
+work as in section 7.5.
+
+**Line.** The section 7.5 resistance line (last two confirmed swing highs,
+second lower), with the pivots at least `min_line_bars` apart. With
+`min_touches = 3`, an earlier confirmed swing high must lie within
+`touch_tol_pct` of the line. Each line gets one attempt per session: once it
+breaks it is never used again, whether or not a trade follows.
+
+**Break** at bar `t`: `close[t-1] <= line(t-1)` (the first close above, so a
+line that becomes known with price already above it is not a break),
+`close[t] >= line(t) * (1 + break_pct)`, and the close in the top
+`1 - break_close_pos` of the bar's range. The line is frozen at the break.
+
+**Retest.** Within `retest_bars` bars after the break, a bar whose low is at
+or below `line * (1 + retest_tol_pct)`. The setup fails on any close below
+`line * (1 - fail_tol_pct)`, on no retest in time, or on no confirmation
+within `confirm_bars` bars of the retest.
+
+**Confirmation** (`confirm`): `rejection`, the retest bar itself closes above
+the line in the top half of its range; `retest_high`, a later bar closes
+above the retest bar's high; `breakout_high`, a later bar closes above the
+break bar's high.
+
+Entry at the confirming close. Stop: the lowest low from the retest bar to the
+confirming bar, less `stop_buffer_pct`, rounded down to the tick. Target:
+entry plus `target_r` times the entry-to-stop distance.
+
+Exit, checked in order each bar: `stop`, `target` (close at or above the
+target; the backtester then exits at the bid on the next bar, it does not
+assume a resting limit filled), `line_fail` (close below
+`line * (1 - fail_tol_pct)`), `end_of_data`. The backtester's 90-minute
+maximum hold and 15:45 flatten still apply.
+
+When wired as a `Strategy`: `limit_price` = `min(ask, close * 1.003)`;
+`expected_edge_pct` uses the section 7.4 target form; `confidence` 1.0;
+`expected_hold` 30 minutes. The inputs snapshot records both pivots, the
+frozen line, the break and retest bars, the retest low and the target.
+
+Sources for the rules (discretionary descriptions, none with numbers):
+FX Replay's write-up of Tori Trades' trendline strategy (3+ touches, close
+past the line, one attempt per line, 2R or more target), Tradezella's break
+and retest playbook (wait for the retest, confirmation candle, stop past the
+retest), and an MQL5 article on trendline breakout and retest (line as a
+zone, no chase without a retest).
+
 ---
 
 ## 8. Configuration
@@ -457,6 +537,10 @@ strategies:
     version: 0.1.0
     enabled: false
     params: {pivot_k: 3, min_strength: 0.05}
+  - name: breakout_retest
+    version: 0.1.0
+    enabled: false
+    params: {confirm: retest_high, target_r: 2.0}
 ```
 
 Changes follow `design.md` 6.4: a pull request with a walk-forward report
@@ -488,9 +572,14 @@ hash. Parameters never change mid-session.
 | swing_trendline no look-ahead | Running on bars truncated at `t` gives the same lines, strength and events before `t` as the full session. |
 | swing_trendline higher lows | A lower second swing low yields no support line; a `structure_break` exit only happens on a bar with no line, and a `close_through` exit only on a close below the line. |
 | Strength scale-free | Multiplying all prices by 10 leaves strength unchanged. |
+| breakout_retest fixture | A hand-built session breaks a falling line, retests it and confirms: one entry at the expected bar, stop and target, exit at the target; each confirmation variant enters on its own bar. |
+| breakout_retest failures | No retest in time, a close back under the line, a wick-only break, a short line, or a missing third touch: no entry. |
+| breakout_retest no look-ahead | Running on bars truncated at `t` gives the same break, retest and entry marks before `t`. |
+| breakout_retest adapter parity | The backtester adapter and `run` make identical trades on the same 1-minute bars, and identical entries on 5-minute bars. |
 
 ## 10. Changelog
 
+- v0.5: `breakout_retest` 0.1.0 added (section 7.6) with its signal core, adapter and tests.
 - v0.4: `swing_trendline` 0.2.0 adds `bar_minutes` (5-minute bars built from 1-minute bars in the backtester).
 - v0.3: `swing_trendline` wired as a `Strategy` for the backtester; its confidence mapping added to section 5.
 - v0.2: `swing_trendline` added (section 7.5) with its signal core, tests and a local chart.

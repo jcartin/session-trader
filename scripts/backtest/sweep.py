@@ -1,7 +1,7 @@
-"""Tune swing_trendline on one window and judge the best settings on the next.
+"""Tune a strategy on one window and judge the best settings on the next.
 
 Usage:
-    python scripts/backtest/sweep.py --store data \\
+    python scripts/backtest/sweep.py --strategy breakout_retest --store data \\
         --tune 2026-09-02:2026-10-30 --test 2026-11-02:2026-12-05 \\
         --universe data/phase0/q2_universe.csv --top 20 \\
         --spreads data/phase0/q3_microstructure.csv --out runs
@@ -20,6 +20,7 @@ import itertools
 import json
 import multiprocessing as mp
 import sys
+from collections import Counter
 from datetime import date
 from pathlib import Path
 
@@ -31,29 +32,42 @@ from session_trader.backtest.config import BacktestConfig, SpreadConfig
 from session_trader.backtest.data import MarketData, load_sessions
 from session_trader.backtest.engine import run_backtest
 from session_trader.backtest.report import metrics, write_run
+from session_trader.signals.breakout_retest import BreakoutRetestParams
 from session_trader.signals.swing_trendline import SwingTrendlineParams
 
 # bar_minutes -> vol_window, so the volatility window spans about an hour or more
 VOL_WINDOW = {1: 30, 5: 12}
-GRID = {
-    "bar_minutes": [1, 5],
-    "pivot_k": [2, 3, 5],
-    "min_strength": [0.05, 0.2, 0.5],
-    "stop_buffer_pct": [0.003, 0.01],
+GRIDS = {
+    "swing_trendline": {
+        "bar_minutes": [1, 5],
+        "pivot_k": [2, 3, 5],
+        "min_strength": [0.05, 0.2, 0.5],
+        "stop_buffer_pct": [0.003, 0.01],
+    },
+    "breakout_retest": {
+        "confirm": ["rejection", "retest_high", "breakout_high"],
+        "bar_minutes": [1, 5],
+        "pivot_k": [2, 3],
+        "target_r": [1.5, 2.5],
+        "retest_tol_pct": [0.003, 0.01],
+    },
 }
+PARAMS = {"swing_trendline": SwingTrendlineParams, "breakout_retest": BreakoutRetestParams}
 MIN_TUNE_TRADES = 30
 KEEP = 3
 
 _SESSIONS: list = []
 
 
-def combos() -> list[SwingTrendlineParams]:
-    keys = list(GRID)
+def combos(strategy: str) -> list:
+    grid = GRIDS[strategy]
+    keys = list(grid)
     out = []
-    for values in itertools.product(*(GRID[k] for k in keys)):
+    for values in itertools.product(*(grid[k] for k in keys)):
         kw = dict(zip(keys, values, strict=True))
-        kw["vol_window"] = VOL_WINDOW[kw["bar_minutes"]]
-        out.append(SwingTrendlineParams(**kw))
+        if strategy == "swing_trendline":
+            kw["vol_window"] = VOL_WINDOW[kw["bar_minutes"]]
+        out.append(PARAMS[strategy](**kw))
     return out
 
 
@@ -61,7 +75,10 @@ def _run(args: tuple[BacktestConfig, date, date]) -> dict:
     cfg, start, end = args
     data = MarketData.from_sessions(_SESSIONS, start, end)
     r = run_backtest(cfg, data)
-    return {"params": cfg.strategy.model_dump(), "metrics": metrics(r), "result": r}
+    m = metrics(r)
+    exits = Counter(str(t["exit_reason"]).removeprefix("exit_rule:") for t in r.trades)
+    m["exits"] = ", ".join(f"{k} {v}" for k, v in exits.most_common())
+    return {"params": cfg.strategy.model_dump(), "metrics": m, "result": r}
 
 
 def window(text: str) -> tuple[date, date]:
@@ -74,24 +91,24 @@ def fmt(m: dict, key: str, spec: str = ".2f") -> str:
     return "n/a" if v is None else format(v, spec)
 
 
-def row(label: str, p: dict, m: dict) -> str:
+def row(label: str, keys: list[str], p: dict, m: dict) -> str:
+    cells = " | ".join(str(p[k]) for k in keys)
     return (
-        f"| {label} | {p['bar_minutes']} | {p['pivot_k']} | {p['vol_window']} | "
-        f"{p['min_strength']} | {p['stop_buffer_pct']} | {m['trades']} | "
+        f"| {label} | {cells} | {m['trades']} | "
         f"{fmt(m, 'win_rate', '.1%')} | {fmt(m, 'expectancy_r')} | "
-        f"{fmt(m, 'profit_factor')} | {fmt(m, 'net_pnl')} |"
+        f"{fmt(m, 'profit_factor')} | {fmt(m, 'net_pnl')} | {m.get('exits', '')} |"
     )
 
 
-HEADER = (
-    "| Run | Bar min | pivot_k | vol_window | min_strength | stop_buffer | Trades | Win | "
-    "Exp. R | PF | Net $ |\n|---|---|---|---|---|---|---|---|---|---|---|"
-)
+def header(keys: list[str]) -> str:
+    cols = ["Run", *keys, "Trades", "Win", "Exp. R", "PF", "Net $", "Exits"]
+    return "| " + " | ".join(cols) + " |\n" + "|---" * len(cols) + "|"
 
 
 def main() -> None:
     global _SESSIONS
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--strategy", choices=sorted(GRIDS), default="swing_trendline")
     ap.add_argument("--store", type=Path, default=Path("data"))
     ap.add_argument("--tune", type=window, required=True)
     ap.add_argument("--test", type=window, required=True)
@@ -109,10 +126,14 @@ def main() -> None:
     spread = SpreadConfig(symbol_spread_pct=measured_spreads(a.spreads) if a.spreads else {})
     _SESSIONS = load_sessions(a.store, symbols, t0, v1)
 
-    def cfg(p: SwingTrendlineParams, s: date, e: date) -> BacktestConfig:
+    def cfg(p, s: date, e: date) -> BacktestConfig:
         return BacktestConfig(start=s, end=e, symbols=tuple(symbols), strategy=p, spread=spread)
 
-    grid = combos()
+    grid = combos(a.strategy)
+    params_cls = PARAMS[a.strategy]
+    keys = list(GRIDS[a.strategy])
+    if a.strategy == "swing_trendline":
+        keys.insert(2, "vol_window")
     ctx = mp.get_context("fork")
     with ctx.Pool(a.workers) as pool:
         tuned = pool.map(_run, [(cfg(p, t0, t1), t0, t1) for p in grid])
@@ -121,13 +142,13 @@ def main() -> None:
     eligible = [t for t in tuned if t["metrics"]["trades"] >= MIN_TUNE_TRADES
                 and t["metrics"]["expectancy_r"] is not None]
     eligible.sort(key=lambda t: t["metrics"]["expectancy_r"], reverse=True)
-    picks = [SwingTrendlineParams(**t["params"]) for t in eligible[:KEEP]]
-    default = SwingTrendlineParams()
+    picks = [params_cls(**t["params"]) for t in eligible[:KEEP]]
+    default = params_cls()
     with ctx.Pool(a.workers) as pool:
         tested = pool.map(_run, [(cfg(p, v0, v1), v0, v1) for p in [*picks, default]])
 
     lines = [
-        f"# swing_trendline sweep: tune {t0} to {t1}, test {v0} to {v1}",
+        f"# {a.strategy} sweep: tune {t0} to {t1}, test {v0} to {v1}",
         "",
         (
             f"{len(grid)} parameter combinations were evaluated on the tuning window; "
@@ -138,19 +159,20 @@ def main() -> None:
         "",
         "## Test window (out of sample)",
         "",
-        HEADER,
+        header(keys),
     ]
     test_ids = []
     for i, t in enumerate(tested):
         d = write_run(t["result"], a.out)
         test_ids.append(d.name)
         label = f"pick {i + 1}" if i < len(picks) else "defaults"
-        lines.append(row(f"{label} `{d.name}`", t["params"], t["metrics"]))
-    lines += ["", "## Tuning window (in sample, not for decisions)", "", HEADER]
+        lines.append(row(f"{label} `{d.name}`", keys, t["params"], t["metrics"]))
+    lines += ["", "## Tuning window (in sample, not for decisions)", "", header(keys)]
     for t in sorted(tuned, key=lambda t: -(t["metrics"]["expectancy_r"] or -99)):
-        lines.append(row("", t["params"], t["metrics"]))
+        lines.append(row("", keys, t["params"], t["metrics"]))
     a.out.mkdir(parents=True, exist_ok=True)
-    name = f"sweep-{t0:%Y%m%d}-{v1:%Y%m%d}"
+    prefix = "sweep" if a.strategy == "swing_trendline" else f"sweep-{a.strategy}"
+    name = f"{prefix}-{t0:%Y%m%d}-{v1:%Y%m%d}"
     (a.out / f"{name}.md").write_text("\n".join(lines) + "\n")
     (a.out / f"{name}.json").write_text(json.dumps(
         {"combinations": len(grid), "tune": tuned, "test_runs": test_ids,
