@@ -26,11 +26,11 @@ def open_utc(day: date) -> datetime:
 
 
 def synthetic_market(symbols: list[str], days: list[date], warm: int = 10,
-                     volume_mult: int = 20) -> MarketData:
+                     volume_mult: int = 20, base_price: float = 2.0) -> MarketData:
     sess = []
     for j, sym in enumerate(symbols):
         for k, day in enumerate(days):
-            df = regime_walk(seed=100 * j + k, start_price=2.0 + j, bar_vol=0.003)
+            df = regime_walk(seed=100 * j + k, start_price=base_price + j, bar_vol=0.003)
             o = open_utc(day)
             df = df.with_columns(
                 ts=pl.datetime_range(o, o + timedelta(minutes=389), "1m", time_zone="UTC"),

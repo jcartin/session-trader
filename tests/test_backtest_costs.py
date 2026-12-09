@@ -192,3 +192,53 @@ def test_unknown_fee_field_is_rejected():
 
 
 _ = (open_utc, timedelta)
+
+
+# resting target and trailing stop ------------------------------------------------
+def test_resting_target_needs_a_tick_through_and_starts_on_the_next_bar():
+    b = broker(spread_pct=0.5)
+    s = bar_session([(2.00, 2.30, 1.99, 2.01, 100_000),
+                     (2.10, 2.22, 2.09, 2.15, 100_000),
+                     (2.15, 2.23, 2.12, 2.20, 100_000)])
+    submit_entry(b, s, limit=2.05, stop=1.90)
+    b.process_bar(s, 0, DAY)
+    b.set_target(1, "AAA", 2.20, s.ts[1])
+    # bar 1: bid at the high (2.22) is 2.21, one tick above 2.20 is needed: 2.21 clears
+    (f,) = b.process_bar(s, 1, DAY)
+    assert (f.kind, f.price, f.qty) == ("target", 2.20, 100)
+    assert b.open_qty(1) == 0 and not b.targets
+
+
+def test_resting_target_touch_is_not_a_fill_and_gap_up_fills_at_the_bid():
+    b = broker(spread_pct=0.5)
+    s = bar_session([(2.00, 2.02, 1.99, 2.01, 100_000),
+                     (2.10, 2.21, 2.09, 2.15, 100_000),
+                     (2.30, 2.32, 2.25, 2.30, 100_000)])
+    submit_entry(b, s, limit=2.05, stop=1.90)
+    b.process_bar(s, 0, DAY)
+    b.set_target(1, "AAA", 2.20, s.ts[1])
+    assert b.process_bar(s, 1, DAY) == []  # bid at the high is 2.20: only a touch
+    (f,) = b.process_bar(s, 2, DAY)
+    assert f.price == pytest.approx(2.29)  # bid at the open, better than the limit
+
+
+def test_stop_wins_when_a_bar_reaches_both():
+    b = broker(spread_pct=0.5)
+    s = bar_session([(2.00, 2.02, 1.99, 2.01, 100_000), (2.00, 2.40, 1.80, 2.00, 100_000)])
+    submit_entry(b, s, limit=2.05, stop=1.90)
+    b.process_bar(s, 0, DAY)
+    b.set_target(1, "AAA", 2.20, s.ts[1])
+    (f,) = b.process_bar(s, 1, DAY)
+    assert f.kind == "stop" and not b.targets
+
+
+def test_exit_ladder_cancels_the_target_and_stops_only_rise():
+    b = broker()
+    s = bar_session([(2.00, 2.02, 1.99, 2.01, 100_000)])
+    submit_entry(b, s, limit=2.05, stop=1.90)
+    b.process_bar(s, 0, DAY)
+    b.set_target(1, "AAA", 2.20, s.ts[0])
+    assert not b.raise_stop(1, 1.85)
+    assert b.raise_stop(1, 1.957) and b.stops[1].stop == pytest.approx(1.95)
+    b.submit_exit(1, "AAA", b0=2.00, now=s.ts[0], flatten=False)
+    assert not b.targets

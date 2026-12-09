@@ -6,7 +6,8 @@ For each session, for each minute ``T`` with at least one bar, in order:
 2. the clock advances to ``T + 1 minute``, when that bar is complete;
 3. the strategy sees each symbol that printed a bar at ``T`` (``on_bar``);
 4. open positions are checked for exits: FLATTENING from ``flatten_at``,
-   the max hold time, then the strategy's ``exit_rule``;
+   the max hold time, then the strategy's ``exit_rule``; otherwise the
+   strategy may raise the stop (``trail_stop``);
 5. while inside the entry window, candidates are filtered and ranked
    (signal-engine.md section 5), run through the risk chain and submitted.
 
@@ -34,6 +35,7 @@ from session_trader.backtest.strategy import (
     Strategy,
     make_strategy,
 )
+from session_trader.backtest.trend import TrendOracle
 
 
 @dataclass
@@ -50,6 +52,7 @@ class Position:
     opened_at: datetime | None = None
     closed_at: datetime | None = None
     exit_reason: str | None = None
+    stop: float | None = None  # the live stop; R is measured from the initial one
     spread_sources: set[str] = field(default_factory=set)
 
     @property
@@ -83,8 +86,9 @@ class Position:
 
     def view(self) -> OpenPosition:
         assert self.opened_at is not None
+        stop = self.candidate.stop_price if self.stop is None else self.stop
         return OpenPosition(self.symbol, self.open_qty, self.avg_entry,
-                            self.candidate.stop_price, self.opened_at, self.candidate)
+                            stop, self.opened_at, self.candidate)
 
     def row(self) -> dict:
         c = self.candidate
@@ -131,13 +135,13 @@ class _Runner:
     """Holds the state of one run; ``run_backtest`` is the entry point."""
 
     def __init__(self, cfg: BacktestConfig, data: MarketData, fees: FeeSchedule | None,
-                 strategy: Strategy | None):
+                 strategy: Strategy | None, trend: TrendOracle | None = None):
         self.cfg = cfg
         self.data = data
         self.ex = cfg.execution
         self.spread = SpreadModel(cfg.spread, self.ex.tick)
         self.broker = BacktestBroker(self.ex, self.spread, fees or FeeSchedule.default())
-        self.strat: Strategy = strategy or make_strategy(cfg.strategy)
+        self.strat: Strategy = strategy or make_strategy(cfg.strategy, trend)
         self.symbols = {s.upper() for s in cfg.symbols}
         self.equity = cfg.starting_equity
         self.start_of_week = self.equity
@@ -169,11 +173,15 @@ class _Runner:
             if p.opened_at is None:
                 p.opened_at = f.ts
                 self.funnel["entries_filled"] += 1
+                if p.candidate.target_price is not None:
+                    self.broker.set_target(p.pid, p.symbol, p.candidate.target_price, f.ts + BAR)
             return
         p.exit_qty += f.qty
         p.exit_proceeds += f.qty * f.price
         if f.kind == "stop":
-            p.exit_reason = "stop"
+            p.exit_reason = "trail_stop" if p.stop is not None else "stop"
+        elif f.kind == "target":
+            p.exit_reason = "target"
         if p.open_qty == 0:
             self.close_position(p, f.ts + BAR)
 
@@ -288,6 +296,10 @@ class _Runner:
             if reason:
                 p.exit_reason = reason
                 self.broker.submit_exit(p.pid, p.symbol, q.bid, now, flatten=flattening)
+                continue
+            new = self.strat.trail_stop(p.view(), ctx)
+            if new is not None and self.broker.raise_stop(p.pid, new):
+                p.stop = self.broker.stops[p.pid].stop
 
     def enter(self, ctx: MarketContext, now: datetime, candidates: list[Candidate]) -> None:
         cfg, positions, funnel = self.cfg, self.positions, self.funnel
@@ -370,9 +382,11 @@ def run_backtest(
     data: MarketData,
     fees: FeeSchedule | None = None,
     strategy: Strategy | None = None,
+    trend: TrendOracle | None = None,
 ) -> BacktestResult:
-    """Replay ``data`` through the strategy, risk chain and broker."""
-    r = _Runner(cfg, data, fees, strategy)
+    """Replay ``data`` through the strategy, risk chain and broker. ``trend``
+    feeds the hourly and weekly structure filters of ``breakout_retest``."""
+    r = _Runner(cfg, data, fees, strategy, trend)
     for day in data.days:
         r.run_day(day)
     return r.result()

@@ -17,6 +17,14 @@ stop_gap_factor * (ref - low))``, but never below the low minus one tick. The
 stop is evaluated before the exit ladder in each bar, which is the
 pessimistic ordering, and stays live during the ladder as the backstop.
 
+Resting target (``set_target``), sell limit ``T`` placed when an entry
+fills and first evaluated on the next bar: fill at the bid at the open if
+that bid is at or above ``T``; otherwise at ``T`` only if the bid at the
+bar's high is at or above ``T`` plus one tick (behind the queue at exactly
+``T``). Same participation cap. It is evaluated after the stop (a bar that
+reaches both is a stop) and is cancelled when an exit ladder starts or the
+stop fills. ``raise_stop`` moves a stop up, never down (trailing).
+
 Exit ladder, sell limit starting at the bid ``B0`` seen at the decision:
 ``ladder_rungs_per_bar`` rungs per bar, one tick apart, never below
 ``B0 * (1 - exit_max_slippage_pct)``. Fill at the bid at the open if it is at
@@ -42,7 +50,7 @@ from session_trader.backtest.fees import FeeSchedule
 from session_trader.backtest.spread import SpreadModel, round_down
 
 Side = Literal["buy", "sell"]
-FillKind = Literal["entry", "exit", "stop", "flatten"]
+FillKind = Literal["entry", "exit", "stop", "target", "flatten"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +97,14 @@ class StopOrder:
     stop: float
 
 
+@dataclass
+class TargetOrder:
+    pid: int
+    symbol: str
+    price: float
+    placed_at: datetime
+
+
 class BacktestBroker:
     def __init__(self, cfg: ExecConfig, spread: SpreadModel, fees: FeeSchedule):
         self.cfg = cfg
@@ -97,6 +113,7 @@ class BacktestBroker:
         self.entries: dict[int, EntryOrder] = {}
         self.exits: dict[int, ExitOrder] = {}
         self.stops: dict[int, StopOrder] = {}
+        self.targets: dict[int, TargetOrder] = {}
         self._ids = itertools.count(1)
 
     # order entry -----------------------------------------------------------
@@ -113,6 +130,19 @@ class BacktestBroker:
             return
         floor = round_down(b0 * (1 - self.cfg.exit_max_slippage_pct / 100), self.cfg.tick)
         self.exits[pid] = ExitOrder(pid, symbol, stop.qty, b0, floor, now, flatten)
+        self.targets.pop(pid, None)
+
+    def set_target(self, pid: int, symbol: str, price: float, now: datetime) -> None:
+        """Rest a sell limit at ``price`` for whatever quantity the stop covers."""
+        if pid not in self.exits:
+            self.targets.setdefault(pid, TargetOrder(pid, symbol, price, now))
+
+    def raise_stop(self, pid: int, stop: float) -> bool:
+        st = self.stops.get(pid)
+        if st is None or st.qty <= 0 or stop <= st.stop + 1e-9:
+            return False
+        st.stop = round_down(stop, self.cfg.tick)
+        return True
 
     def escalate_flatten(self, pid: int) -> None:
         if pid in self.exits:
@@ -171,6 +201,31 @@ class BacktestBroker:
             fills.append(self._fill(ts, pid, sym, "sell", "stop", st.qty, price, day, src))
             st.qty = 0
             self.exits.pop(pid, None)
+            self.targets.pop(pid, None)
+
+        bid_hi = None
+        for pid, tg in list(self.targets.items()):
+            if tg.symbol != sym or tg.placed_at > ts:
+                continue
+            st = self.stops.get(pid)
+            if st is None or st.qty <= 0:
+                del self.targets[pid]
+                continue
+            price = None
+            if bid_o >= tg.price - 1e-9:
+                price = bid_o
+            else:
+                if bid_hi is None:
+                    bid_hi, _, _ = self.spread.quote(sym, h, et)
+                if bid_hi >= tg.price + cfg.tick - 1e-9:
+                    price = tg.price
+            qty = min(st.qty, cap_left)
+            if price is not None and qty > 0:
+                cap_left -= qty
+                st.qty -= qty
+                if st.qty <= 0:
+                    del self.targets[pid]
+                fills.append(self._fill(ts, pid, sym, "sell", "target", qty, price, day, src))
 
         minutes_left = _minutes_between(et, cfg.market_close)
         for pid, x in list(self.exits.items()):
@@ -216,6 +271,7 @@ class BacktestBroker:
         """Close whatever is left at ``price`` (end of session)."""
         st = self.stops.get(pid)
         self.exits.pop(pid, None)
+        self.targets.pop(pid, None)
         if st is None or st.qty <= 0:
             return None
         f = self._fill(ts, pid, symbol, "sell", "flatten", st.qty, price, day, source)

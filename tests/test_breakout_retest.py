@@ -254,3 +254,76 @@ def test_break_needs_relative_volume_when_asked():
     assert ("entry", 13) in marks(r)
     with pytest.raises(ValueError):
         walk(BARS, None, min_break_rvol=1.5)
+
+
+# 0.3.0: resting target, trailing stop, trend filters ----------------------------
+def test_resting_target_exits_on_the_bar_that_trades_through_it():
+    # target 10.33 + 1.5 * 0.24 = 10.69: bar 15 reaches 10.7 but closes at 10.6
+    close = walk(BARS, target_r=1.5)
+    limit = walk(BARS, target_r=1.5, exit_fill="limit")
+    assert marks(close)[-1] == ("exit", 16)
+    assert marks(limit)[-1] == ("exit", 15)
+    x = limit.events[-1]
+    assert x.reason == "target" and x.price == pytest.approx(10.69)
+
+
+def test_trail_stop_rises_after_the_trigger_and_never_falls():
+    p = P.model_copy(update={"trail_trigger_r": 1.0, "trail_r": 0.5})
+    assert br.trail_stop(10.0, 9.8, 9.8, 10.19, p) == 9.8  # below +1R
+    assert br.trail_stop(10.0, 9.8, 9.8, 10.2, p) == pytest.approx(10.1)
+    assert br.trail_stop(10.0, 9.8, 10.15, 10.2, p) == pytest.approx(10.15)
+    off = P.model_copy(update={"trail_trigger_r": 0.0})
+    assert br.trail_stop(10.0, 9.8, 9.8, 11.0, off) == 9.8
+
+
+def test_trailing_stop_in_the_signal_core():
+    # entry 10.33, R 0.24; bar 14 high 10.5 is under +1R (10.57); bar 15's 10.7 is
+    # over it, so the stop moves to 10.7 - 0.24 = 10.46 and bar 16's low 10.6 holds.
+    bars = list(BARS)
+    bars[16] = (10.75, 10.4, 10.45)
+    r = walk(bars, trail_trigger_r=1.0, target_r=5.0)
+    x = r.events[-1]
+    assert (x.kind, x.index, x.reason) == ("exit", 16, "stop")
+    assert x.price == pytest.approx(10.46)
+    assert r.trades[0].r_multiple > 0
+
+
+@pytest.mark.parametrize(
+    ("state", "wanted", "ok"),
+    [("up", "any", True), ("unknown", "any", True), ("up", "up", True), ("range", "up", False),
+     ("down", "down", True), ("range", "not_down", True), ("down", "not_down", False),
+     ("unknown", "not_up", False)],
+)
+def test_trend_ok(state, wanted, ok):
+    assert br.trend_ok(state, wanted) is ok
+
+
+def test_trend_filter_needs_an_oracle_and_blocks_unknown_structure():
+    from session_trader.backtest.trend import TrendOracle
+
+    params = P.model_copy(update={"bar_minutes": 1, "hour_trend": "up"})
+    with pytest.raises(ValueError):
+        BreakoutRetestStrategy(params)
+    o, h, lo, c = ohlc(BARS)
+    assert _drive(BreakoutRetestStrategy(params, TrendOracle({})), o, h, lo, c) == []
+    assert _drive(BreakoutRetestStrategy(P.model_copy(update={"bar_minutes": 1})), o, h, lo, c)
+
+
+def test_engine_with_resting_target_and_trailing_stop():
+    days = trading_days(date(2026, 9, 1), 14)
+    data = synthetic_market(["AAA", "BBB"], days, base_price=3.5)  # one tick < 0.3 percent
+    params = br.BreakoutRetestParams(
+        pivot_k=2, bar_minutes=1, exit_fill="limit", target_r=1.0, trail_trigger_r=0.5,
+        trail_r=0.5,
+    )
+    spread = SpreadConfig(symbol_spread_pct={"AAA": 0.1, "BBB": 0.1})
+    cfg = BacktestConfig(start=days[10], end=days[-1], symbols=("AAA", "BBB"), strategy=params,
+                         spread=spread)
+    r = run_backtest(cfg, data)
+    reasons = {t["exit_reason"] for t in r.trades}
+    assert r.trades and reasons <= {
+        "stop", "trail_stop", "target", "max_hold", "flatten", "eod_forced", "exit_rule:line_fail"
+    }
+    for t in r.trades:  # R stays measured from the initial stop
+        if t["exit_reason"] == "target":
+            assert t["avg_exit"] >= t["reference_price"]

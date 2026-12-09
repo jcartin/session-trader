@@ -1,6 +1,6 @@
 # Signal Engine Design
 
-Status: draft v0.7, 2026-12-08
+Status: draft v0.8, 2026-12-09
 Companion to `design.md` sections 3, 5.3, 5.4 and 5.7; `backtester.md` sections 1 and 2; `data-layer.md` sections 2 and 5.
 
 The signal engine turns market data into ranked trade candidates. It never
@@ -466,6 +466,11 @@ and on 5-minute bars. Long only.
 | `atr_window` | 14 | 2 to 100 |
 | `min_break_rvol` | 0.0 (off) | 0.0 to 10.0 |
 | `rvol_window` | 12 | 2 to 100 |
+| `exit_fill` | `close` | `close`, `limit` |
+| `trail_trigger_r` | 0.0 (off) | 0.0 to 10.0 |
+| `trail_r` | 1.0 | above 0 to 10.0 |
+| `hour_trend` | `any` (off) | `any`, `up`, `down`, `not_up`, `not_down` |
+| `week_trend` | `any` (off) | `any`, `up`, `down`, `not_up`, `not_down` |
 
 Defaults are uncalibrated starting points. Bars, pivots and `bar_minutes`
 work as in section 7.5.
@@ -504,11 +509,38 @@ tick. The floors exist because on $1 to $5 names a retest stop is often only
 first sweep's stops realized -1.26R). Target:
 entry plus `target_r` times the entry-to-stop distance.
 
-Exit, checked in order each bar: `stop`, `target` (close at or above the
-target; the backtester then exits at the bid on the next bar, it does not
-assume a resting limit filled), `line_fail` (close below
-`line * (1 - fail_tol_pct)`), `end_of_data`. The backtester's 90-minute
-maximum hold and 15:45 flatten still apply.
+Exit, checked in order each bar: `stop`, `target`, `line_fail` (close below
+`line * (1 - fail_tol_pct)`), `end_of_data`. How the target is taken depends
+on `exit_fill`: with `close`, a close at or above the target is a decision
+and the backtester exits on the next bar through the exit ladder at the bid
+(so a target often realizes about 1R less than planned on these spreads);
+with `limit`, a sell limit at the target rests from the bar after the entry
+fills and fills under `backtester.md` section 2's exit rule (at the bid at
+the open when it gaps over, else at the target when the bid at the high is a
+tick above it). A bar that reaches both the stop and a resting target counts
+as a stop. The backtester's 90-minute maximum hold and 15:45 flatten still
+apply.
+
+**Trailing stop** (`trail_trigger_r > 0`): R is the entry-to-initial-stop
+distance. Once the highest high of the completed bars after the signal bar
+reaches `entry + trail_trigger_r * R`, the stop rises to that high less
+`trail_r * R`, rounded down to the tick, and never falls (`trail_stop`). In
+the backtester the strategy proposes the new stop after each completed bar
+(`Strategy.trail_stop`) and the broker raises the resting stop; R in the
+reports stays measured from the initial stop, and a stop that fills after
+moving is reported as `trail_stop`.
+
+**Trend filters** (`hour_trend`, `week_trend`): at the confirming close, the
+hourly and weekly swing structure (paper Definition 3.1 on the last two
+confirmed swing highs and lows, `mtf.lines.structure` with the section 7.7
+pivot settings) must be in the listed state; `not_up` and `not_down` also
+reject `unknown`. Only bars complete at the decision time count (a week is
+complete at its last session's close). The structure comes from
+`backtest/trend.py` (`TrendOracle`), built from the store's daily
+split-adjusted and minute bars; a strategy with a filter on and no oracle
+refuses to start. These test the section 7.7 study's exploratory hint
+(hourly `up` and weekly `down` at the break were the only cells above zero,
+on 15 to 19 trades each).
 
 When wired as a `Strategy`: `limit_price` = `min(ask, close * 1.003)`;
 `expected_edge_pct` uses the section 7.4 target form; `confidence` 1.0;
@@ -762,10 +794,13 @@ hash. Parameters never change mid-session.
 | mtf cascade no look-ahead | The cascade at time `x` on full data equals the cascade on bars truncated to those complete at `x`. |
 | mtf refinement | A child line inside the band replaces a parent that fails at the lower resolution; with no child near, the parent is carried (`inherited`). |
 | mtf three questions | Break, retest and close give an entry; a wick through is no break; a close back under fails; no retest in time ends the setup. |
+| breakout_retest exits (0.3.0) | A resting target exits on the bar that trades through it, where the close rule waits for a close; the trailing stop starts only at `trail_trigger_r` and never falls; a bar that reaches both stop and target is a stop. |
+| breakout_retest trend filters | `trend_ok` passes and rejects each structure state as listed; a filter with no oracle refuses to start; `unknown` structure blocks `up`. |
 | breakout_retest adapter parity | The backtester adapter and `run` make identical trades on the same 1-minute bars, and identical entries on 5-minute bars. |
 
 ## 10. Changelog
 
+- v0.8: `breakout_retest` 0.3.0 adds a resting-limit target (`exit_fill`), a trailing stop (`trail_trigger_r`, `trail_r`) and hourly and weekly trend filters (`hour_trend`, `week_trend`), all off by default.
 - v0.7: section 7.7, multi-timeframe trendline cascade (month to hour), the three entry questions on 5-minute bars, selection measures, study and local chart. Research code, not a `Strategy` yet.
 - v0.6: `breakout_retest` 0.2.0 adds stop-distance floors (`min_stop_ticks`, `stop_atr_mult`) and a breakout relative-volume filter (`min_break_rvol`), all off by default.
 - v0.5: `breakout_retest` 0.1.0 added (section 7.6) with its signal core, adapter and tests.
