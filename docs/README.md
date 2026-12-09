@@ -13,7 +13,7 @@ documents disagree, the component document is more recent and wins until
 | `research/` | The three underlying research reports with every source: R1 legal status and manipulation, R2 broker and data terms, R3 tax, records and OTC |
 | `data-layer.md` | Storage layout, Parquet and DuckDB schema, point-in-time attributes, vendor adapter protocol, adjustment, quality flags, ingestion jobs, phase 0 measurements |
 | `screener.md` | Universe filter pipeline, ranking score, pump-detection score, point-in-time guarantee, output tables |
-| `signal-engine.md` | Strategy protocol, MarketContext and look-ahead guard, Candidate and ExitSignal schemas, conflict resolution, three starter strategies |
+| `signal-engine.md` | Strategy protocol, MarketContext and look-ahead guard, Candidate and ExitSignal schemas, conflict resolution, starter strategies, the trendline strategies (7.5, 7.6) and the multi-timeframe trendline cascade with the three entry questions (7.7) |
 | `risk-manager.md` | Rule chain, sizing math with worked examples, loss limits and what they force, config split and change path, invariants and tests |
 | `execution.md` | Broker protocol and models, order lifecycle, entry pricing, exit ladder, protective stops, reconciliation, Alpaca adapter, error taxonomy, FakeBroker |
 | `session-controller.md` | State machine including LOCKED and HALTED_EXPOSURE, transition table, timers, PREFLIGHT checklist, operator commands, crash recovery, tests |

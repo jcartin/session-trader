@@ -1,6 +1,6 @@
 # Signal Engine Design
 
-Status: draft v0.6, 2026-12-08
+Status: draft v0.7, 2026-12-08
 Companion to `design.md` sections 3, 5.3, 5.4 and 5.7; `backtester.md` sections 1 and 2; `data-layer.md` sections 2 and 5.
 
 The signal engine turns market data into ranked trade candidates. It never
@@ -522,6 +522,175 @@ and retest playbook (wait for the retest, confirmation candle, stop past the
 retest), and an MQL5 article on trendline breakout and retest (line as a
 zone, no chase without a retest).
 
+### 7.7 Multi-timeframe trendlines (top-down cascade) and the three questions
+
+Idea, from Tori Trades' practice: draw the trendline on the monthly chart
+first, then re-draw it on the weekly, daily and hourly charts, each time
+pinning it to that timeframe's swing points. The line that survives is the
+one to watch intraday, and a trade needs yes to three questions: has price
+broken the line, has it pulled back and retested it, and has the candle
+closed? This section turns that process into an algorithm. It is research
+code, not yet a `Strategy`: nothing is wired into the backtester or
+`strategies.yaml`.
+
+Status: `src/session_trader/signals/mtf/` (`bars.py`, `lines.py`,
+`entry.py`, `study.py`, `criteria.py`); study driver
+`scripts/research/mtf_study.py`; local chart `scripts/charts/mtf_chart.py`
+(`src/session_trader/viz/mtf_chart.py`). Long only.
+
+**Session time.** Every timeframe sits on one axis, `x = session index +
+fraction of the 390-minute session elapsed` (`bars.py`). Month, week and day
+bars come from split-adjusted daily bars (data-layer.md 1.1); hour and
+5-minute bars from minute bars, put on the daily bars' price basis
+(`study.align_to_daily`). Each bar records where on the axis its high and
+low printed, from the minute data where it exists, so a monthly pivot is
+anchored at the day and minute of the extreme ("anchor snapping"). Lines are
+straight in log price on this axis, so one line means the same thing on
+every timeframe and its slope is a fractional move per session.
+
+**Lines at one timeframe** (`lines.py`). Pivots are `swing.find_pivots`
+with order `pivot_k` (section 7.5), only those confirmed before the decision
+time and within `lookback_bars`; the last `max_pivots` of each kind are
+used. Every pair of same-kind pivots at least `min_span_bars` apart is a
+candidate (lows for support, highs for resistance). Tolerance `tol` is
+`tol_atr` times the timeframe's mean log true range over `atr_window` bars.
+A candidate is scored by *touches* (separate swings within `tol` of the line
+without closing through it; consecutive touching bars count once), minus
+`violation_penalty` per close through the line between its anchors, plus
+`span_weight * log(1 + span)`. More than `max_inside_violations` closes
+through between the anchors disqualifies it (the paper's convex-hull rule).
+The first close through after the second anchor marks it broken. Live lines
+rank above broken ones, then by score.
+
+**The cascade** (`lines.cascade`). Take the best line at the root timeframe.
+At each lower timeframe, consider only that timeframe's candidate lines
+whose two anchors, and whose value now, lie within `band_atr` times *that
+timeframe's* ATR of the parent line. The best of those, or the parent line
+itself re-scored at this resolution if it scores at least as well, becomes
+the line (`origin` `refined` or `inherited`). The band narrows as the
+timeframe shrinks, which is the refinement. A parent that fails the
+inside-violation rule at the lower resolution is replaced by a child if one
+fits; otherwise it is carried with its violations recorded. Cascades run
+from each root (month, week, day, hour) down to the hour.
+
+| Level | `pivot_k` | `lookback_bars` | `min_span_bars` |
+|---|---|---|---|
+| month | 2 | 72 | 3 |
+| week | 3 | 156 | 4 |
+| day | 5 | 250 | 10 |
+| hour | 5 | 420 | 10 |
+
+All levels: `max_pivots` 12, `tol_atr` 0.25, `band_atr` 1.0, `atr_window`
+14. Cascade: `max_inside_violations` 0, `violation_penalty` 3.0,
+`span_weight` 0.5. Defaults are uncalibrated starting points.
+
+**In play** (`study.lines_in_play`). At the open and at each hourly close,
+the hour-level end of each cascade's resistance line is in play when every
+level of its chain is live, it passed the inside-violation rule, it sits
+above the last hourly close, and it is within `max_distance_atr` (1.0)
+daily ATRs of it. Identical lines from several roots are merged and keep
+the highest root.
+
+**The three questions** (`entry.QuestionTracker`, per line, on 5-minute
+bars, setups do not carry overnight):
+
+1. *Broken?* A `break_tf` candle (`m5` or `hour`) closes at least
+   `break_pct` above the line, its close is in the top `1 - break_close_pos`
+   of its range, and the previous close of that timeframe was not already
+   past the threshold (it may be the prior session's close, so a gap that
+   holds counts). The line is frozen.
+2. *Retested?* Within `retest_bars` bars after the break, a bar's low comes
+   within `retest_tol_pct` of the line. Any close below
+   `line * (1 - fail_tol_pct)` ends the setup.
+3. *Candle closed?* `retest_high`: within `confirm_bars` of the retest, a
+   candle closes above the retest bar's high. `rejection`: the retest candle
+   itself closes above the line in the top half of its range.
+
+Entry at the confirming close, not after `last_entry_minute` (15:00 ET).
+Stop: the lowest low since the retest less `stop_buffer_pct`, at least
+`min_stop_ticks` ticks away (the floor section 7.6 showed was needed),
+rounded down. Target `target_r` R as a resting limit (filled at the target
+when the high clears it by a tick). Exits in order: stop (at the worse of
+the open and the stop), target, a close below `line * (1 - fail_tol_pct)`,
+the 15:55 ET flat. Net R subtracts `cost_pct` of the entry price, the
+round-trip cost the reference run measured.
+
+| Parameter | Default | Range |
+|---|---|---|
+| `break_tf` | `m5` | `m5`, `hour` |
+| `break_pct` | 0.002 | 0.0 to 0.05 |
+| `break_close_pos` | 0.5 | 0.0 to 1.0 |
+| `retest_bars` | 12 | 1 to 78 |
+| `retest_tol_pct` | 0.003 | 0.0 to 0.05 |
+| `fail_tol_pct` | 0.003 | 0.0 to 0.05 |
+| `confirm` | `retest_high` | `retest_high`, `rejection` |
+| `confirm_bars` | 6 | 1 to 78 |
+| `stop_buffer_pct` | 0.002 | 0.0 to 0.05 |
+| `min_stop_ticks` | 10 | 0 to 100 |
+| `target_r` | 2.0 | above 0 to 10 |
+| `last_entry_minute` | 330 | 0 to 390 |
+| `flat_minute` | 385 | 0 to 390 |
+| `cost_pct` | 0.0047 | 0.0 to 0.05 |
+
+**Study variants** (`scripts/research/mtf_study.py`): `cascade` (the
+method), `unrefined` (each root's line as drawn, never refined: does
+refinement help?) and `hour_local` (hourly lines only: does the higher
+timeframe add anything?), each with both `break_tf` and both `confirm`
+values. One position per symbol at a time; when several lines confirm on
+one bar the highest root wins.
+
+**Selection measures** (`criteria.measure`, daily bars, the 250 sessions
+before `as_of`): `touch_hold_rate` (share of touches of a live daily line
+that closed on the right side), `retest_rate` (share of daily resistance
+breaks that came back to the line within 5 sessions without closing back
+under it), `break_follow_atr` (median 10-session move after a break, in
+daily ATRs), `aligned_levels` (month, week and day in an up structure),
+`line_nearby_rate` (sessions with a live day-or-higher resistance line
+within one ATR above the close) and `daily_atr_pct`. `touch_hold_null` is
+the same hold rate on the name's daily bars shuffled into random order
+(`criteria.shuffled_daily`, mean of 3 seeds): the rate a name gets by
+chance.
+
+**First results** (phase-0 top 20, 2026-09-02 to 2026-12-05, all defaults,
+nothing tuned; written by `mtf_study.py` to `runs/mtf-20260902-20261205/`):
+
+- Every variant is near zero gross and negative after costs. Headline rule
+  (`cascade`, `m5` break, `retest_high`): 60 trades, 32% winners, +0.02R
+  gross, -0.18R net. Best of the 12: `unrefined`, `m5`, `retest_high`,
+  70 trades, +0.09R gross, -0.13R net. Costs are about 0.2R a trade at the
+  median 2.3% stop distance.
+- The higher timeframes rarely matter intraday: of 776 line-sessions in
+  play, 660 were hour-rooted, 80 day, 28 month, 8 week. A monthly or weekly
+  line is seldom within a daily ATR of price.
+- Refinement did not help: `unrefined` matched or beat `cascade` in every
+  pairing, and `hour_local` was as good as either.
+- The funnel: about 30% of lines in play break; 71% to 83% of breaks are
+  retested within an hour (Bulkowski's throwback rate is 59%); 37% to 50%
+  of retests confirm.
+- `rejection` confirmation and an hourly break candle were worse than
+  `retest_high` on 5-minute candles.
+- Selection measures: across 59 names the mean daily `touch_hold_rate`
+  (0.52) equals its shuffled null (0.53); 9 names beat their null by 0.10
+  or more and 13 fall short by as much, about what chance gives. No measure
+  ranked the 20 traded names by result (all Spearman |rho| <= 0.40 on 3 to
+  17 trades per name).
+
+**Selection criteria (proposed, not validated).** Hard filters: the
+screener's price, liquidity and spread rules (screener.md); at least 250
+sessions of daily history; no leveraged or inverse ETFs (eight of the
+phase-0 top 60 appear to be). Then rank by `touch_hold_rate - touch_hold_null` (a name
+that respects its lines more than chance), `line_nearby_rate` (how often it
+offers a setup) and cost per R (`cost_pct * price / stop distance`, lower
+is better), and require the hour structure not to be down. None of these
+has shown predictive power yet; they are what the next, larger test
+should check.
+
+Sources: Tori Trades, "The Trend Is Your Friend Until the End" (log-price
+lines through swing pivots, Definition 3.1 and 3.2, the convex-hull remark,
+Bulkowski's touch, length and throwback statistics); the three questions
+and the month-to-hour process are from her teaching, as relayed by the
+operator.
+
 ---
 
 ## 8. Configuration
@@ -590,10 +759,14 @@ hash. Parameters never change mid-session.
 | breakout_retest failures | No retest in time, a close back under the line, a wick-only break, a short line, or a missing third touch: no entry. |
 | breakout_retest no look-ahead | Running on bars truncated at `t` gives the same break, retest and entry marks before `t`. |
 | breakout_retest filters | `min_stop_ticks` and `stop_atr_mult` widen the stop and move the target with it; with `min_break_rvol` a break on flat volume is ignored and a loud one is taken. |
+| mtf cascade no look-ahead | The cascade at time `x` on full data equals the cascade on bars truncated to those complete at `x`. |
+| mtf refinement | A child line inside the band replaces a parent that fails at the lower resolution; with no child near, the parent is carried (`inherited`). |
+| mtf three questions | Break, retest and close give an entry; a wick through is no break; a close back under fails; no retest in time ends the setup. |
 | breakout_retest adapter parity | The backtester adapter and `run` make identical trades on the same 1-minute bars, and identical entries on 5-minute bars. |
 
 ## 10. Changelog
 
+- v0.7: section 7.7, multi-timeframe trendline cascade (month to hour), the three entry questions on 5-minute bars, selection measures, study and local chart. Research code, not a `Strategy` yet.
 - v0.6: `breakout_retest` 0.2.0 adds stop-distance floors (`min_stop_ticks`, `stop_atr_mult`) and a breakout relative-volume filter (`min_break_rvol`), all off by default.
 - v0.5: `breakout_retest` 0.1.0 added (section 7.6) with its signal core, adapter and tests.
 - v0.4: `swing_trendline` 0.2.0 adds `bar_minutes` (5-minute bars built from 1-minute bars in the backtester).

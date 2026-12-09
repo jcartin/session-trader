@@ -1,6 +1,6 @@
 # Data Layer Design
 
-Status: draft v0.3, 2026-12-06. Companion to `design.md` section 4,
+Status: draft v0.4, 2026-12-08. Companion to `design.md` section 4,
 `backtester.md` sections 1, 4, 5 and 7, and `screener.md` section 5.
 
 The data layer is the first code the project writes, because the phase 0
@@ -16,6 +16,7 @@ what looks wrong, and never let a reader see the future.
 data/                              # gitignored, local or on the VPS volume
   raw/<vendor>/bars_1m/<SYMBOL>/<YYYY-MM>.parquet     # as received, unadjusted
   raw/<vendor>/bars_1d/<YYYY>.parquet                 # all symbols, one file per year
+  raw/<vendor>/bars_1d_split/<SYMBOL>.parquet         # vendor split-adjusted, see 1.1
   raw/<vendor>/quotes/<SYMBOL>/<YYYY-MM-DD>.parquet   # NBBO samples, where collected
   raw/<vendor>/halts/<YYYY-MM-DD>.parquet
   ref/symbols.parquet                # symbol master with listing and delisting dates
@@ -32,6 +33,25 @@ the two are joined only in reports.
 Why not Postgres for bars: a year of minute bars for 1,500 symbols is around
 150 million rows. Parquet compresses that to a few gigabytes and DuckDB scans
 it faster than Postgres would, with no server to run during research.
+
+### 1.1 Split-adjusted daily bars (interim)
+
+Until `ref/corporate_actions.parquet` exists, the multi-timeframe trendline
+research (signal-engine.md 7.7) reads daily bars that Alpaca has already
+split-adjusted (`Adjustment.SPLIT`), stored one file per symbol by
+`scripts/ingest/fetch_daily_bars.py` (`store.write_daily_bars`,
+`store.read_daily_bars`). This departs from section 4 (adjust on read) on
+purpose: lines drawn across years of $1 to $5 names are meaningless across a
+reverse split, and the vendor's adjustment is the only source available
+today. Each fetch re-downloads the whole history, because a new split
+changes every earlier adjusted price.
+
+Two consequences. A split after a decision date scales all earlier prices
+by the same factor, so lines in log price keep their shape, but absolute
+prices before the split are not what traded (do not apply a price band to
+them). Minute bars stay raw; readers that combine the two put minute bars on
+the daily basis per session where they disagree by more than 10 percent
+(`signals/mtf/study.align_to_daily`).
 
 ---
 
@@ -270,6 +290,7 @@ assumptions.
 
 ## 9. Changelog
 
+- v0.4: section 1.1, split-adjusted daily bars from Alpaca (`AlpacaBars.daily_bars`, `fetch_daily_bars.py`) as an interim source for multi-timeframe research.
 - v0.3: Alpaca minute-bar adapter, Parquet store and backfill script implemented; phase 0 script defaults to the SIP feed.
 - v0.2: `symbol_attributes` history table for point-in-time reads, `filings`
   table, screener funnel and rejection tables, after `screener.md` review.
