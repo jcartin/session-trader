@@ -39,10 +39,23 @@ moved further down if needed so the entry-to-stop distance is at least
 of the last ``atr_window`` bars; rounded down to the tick. Target: entry + ``target_r`` times the risk.
 
 Exit (when long), checked in this order
-  1. ``stop``: the bar trades at or below the stop.
-  2. ``target``: the close is at or above the target.
+  1. ``stop``: the bar trades at or below the stop (the trailed stop, if
+     trailing is on).
+  2. ``target``: with ``exit_fill = "close"``, the close is at or above the
+     target; with ``exit_fill = "limit"``, a resting sell limit at the target
+     that fills when the bar trades through it.
   3. ``line_fail``: the close is below ``line * (1 - fail_tol_pct)``.
   4. ``end_of_data``: the last bar closes any open position.
+
+Trailing stop (0.3.0, off when ``trail_trigger_r = 0``): once a completed
+bar's high since entry reaches ``entry + trail_trigger_r * R``, the stop
+rises to ``highest high - trail_r * R`` (rounded down to the tick) and never
+falls (``trail_stop``).
+
+Trend filters (0.3.0, applied by the backtest adapter at the confirming
+close, from data that closed before it): ``hour_trend`` and ``week_trend``
+require the hourly or weekly swing structure (Tori Trades' Definition 3.1,
+``mtf.lines.structure``) to be in the listed state. ``any`` is off.
 """
 
 from __future__ import annotations
@@ -58,11 +71,13 @@ from session_trader.signals.swing import Pivot, find_pivots
 from session_trader.signals.trendline import Trendline, resistance_line
 
 NAME = "breakout_retest"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 TICK = 0.01
 
 Confirm = Literal["rejection", "retest_high", "breakout_high"]
 ExitReason = Literal["stop", "target", "line_fail", "end_of_data"]
+ExitFill = Literal["close", "limit"]
+TrendState = Literal["any", "up", "down", "not_up", "not_down"]
 
 
 class BreakoutRetestParams(BaseModel, frozen=True):
@@ -90,6 +105,12 @@ class BreakoutRetestParams(BaseModel, frozen=True):
     min_break_rvol: float = Field(0.0, ge=0.0, le=10.0)
     rvol_window: int = Field(12, ge=2, le=100)
     bar_minutes: int = Field(5, ge=1, le=15)
+    # 0.3.0: how the target is taken, a trailing stop (0 = off) and trend filters
+    exit_fill: ExitFill = "close"
+    trail_trigger_r: float = Field(0.0, ge=0.0, le=10.0)
+    trail_r: float = Field(1.0, gt=0.0, le=10.0)
+    hour_trend: TrendState = "any"
+    week_trend: TrendState = "any"
 
     @field_validator("bar_minutes")
     @classmethod
@@ -262,11 +283,34 @@ class RetestTracker:
         return Entry(t, close, stop, target, s.line, s.break_index, s.retest_index, s.retest_low)
 
 
+def trend_ok(state: str, wanted: TrendState) -> bool:
+    """Whether a swing structure (``up``, ``down``, ``range``, ``unknown``) passes."""
+    if wanted == "any":
+        return True
+    if wanted in ("up", "down"):
+        return state == wanted
+    return state != wanted.removeprefix("not_") and state != "unknown"
+
+
+def trail_stop(
+    entry: float, stop0: float, stop: float, highest: float, p: BreakoutRetestParams
+) -> float:
+    """The stop after trailing: ``stop0`` is the initial stop (it defines R),
+    ``stop`` the current one and ``highest`` the highest completed high since entry."""
+    risk = entry - stop0
+    if p.trail_trigger_r <= 0 or risk <= 0 or highest < entry + p.trail_trigger_r * risk:
+        return stop
+    return max(stop, _round_down(highest - p.trail_r * risk))
+
+
 def exit_decision(
     line: Trendline, target: float, close: float, t: int, p: BreakoutRetestParams
 ) -> ExitReason | None:
-    """Rule-based exits at the close of bar ``t`` when long (the stop is separate)."""
-    if close >= target:
+    """Rule-based exits at the close of bar ``t`` when long (the stop is separate).
+
+    With ``exit_fill = "limit"`` the target is a resting order, not a decision here.
+    """
+    if p.exit_fill == "close" and close >= target:
         return "target"
     if close < line.value_at(t) * (1 - p.fail_tol_pct):
         return "line_fail"
@@ -333,6 +377,7 @@ def run(
     known: list[Pivot] = []
     cursor = 0
     pos: Entry | None = None
+    stop = highest = 0.0
 
     for t in range(n):
         while cursor < len(pivots) and pivots[cursor].confirmed_at <= t:
@@ -343,8 +388,10 @@ def run(
         if pos is not None:
             reason: ExitReason | None = None
             price = closes[t]
-            if lows[t] <= pos.stop:
-                reason, price = "stop", min(opens[t], pos.stop)
+            if lows[t] <= stop:
+                reason, price = "stop", min(opens[t], stop)
+            elif p.exit_fill == "limit" and highs[t] >= pos.target:
+                reason, price = "target", max(opens[t], pos.target)
             else:
                 reason = exit_decision(pos.line, pos.target, closes[t], t, p)
                 if reason is None and t == n - 1:
@@ -352,6 +399,9 @@ def run(
             if reason is not None:
                 out.events.append(RetestEvent(t, "exit", price, reason))
                 pos, exited = None, True
+            else:
+                highest = max(highest, highs[t])
+                stop = trail_stop(pos.price, pos.stop, stop, highest, p)
 
         before = tracker.setup
         retested = before.retest_index if before else None
@@ -364,7 +414,7 @@ def run(
         ):
             out.events.append(RetestEvent(t, "retest", lows[t], "retest"))
         if entry is not None and pos is None and not exited and t < n - 1:
-            pos = entry
+            pos, stop, highest = entry, entry.stop, entry.price
             out.events.append(
                 RetestEvent(t, "entry", entry.price, p.confirm, entry.stop, entry.target)
             )

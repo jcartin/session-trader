@@ -1,6 +1,6 @@
 # Backtester Design
 
-Status: draft v0.5, 2026-12-08; slice A implemented (section 12). Companion to `design.md` sections 3, 5 and 7, and `simulation-mode.md`.
+Status: draft v0.6, 2026-12-09; slice A implemented (section 12). Companion to `design.md` sections 3, 5 and 7, and `simulation-mode.md`.
 
 The backtester exists to answer one question honestly: would this strategy,
 run through this risk manager, against these fills, have had positive
@@ -81,6 +81,13 @@ quote or bar.
 - During FLATTENING, after the ladder is exhausted, a marketable limit fills
   at the bid minus `flatten_impact` (section 3).
 
+**Resting target:** when a strategy's candidate carries a `target_price`,
+a sell limit at that price rests from the bar after the entry fills, for
+whatever quantity the stop covers, and fills under the exit rule above (no
+ladder). It is evaluated after the stop within a bar, so a bar that reaches
+both is a stop, and is cancelled when an exit ladder starts, the stop fills
+or the position is force-closed.
+
 **Protective stop:** modeled as a stop-limit at the broker. Triggers when
 the bar's low touches the stop price. Fill price is `ref` minus a gap term,
 where `ref` is the lower of the stop and the bar's open (a bar that opens
@@ -90,7 +97,8 @@ one tick and the `ref`-to-low distance scaled by `stop_gap_factor` (default
 stops; the model must not assume the stop price. The stop is evaluated
 before the exit ladder within a bar and stays live while the ladder works,
 which is the pessimistic ordering (live, `execution.md` EX-21 cancels it
-first; the backtest keeps it as the backstop).
+first; the backtest keeps it as the backstop). A strategy may raise the stop
+after a completed bar (`Strategy.trail_stop`); the broker never lowers it.
 
 The fill model has a `pessimism` setting with three levels used in reports:
 
@@ -300,7 +308,8 @@ Slice A (build order steps 1 to 5, plus the fee table) is in
 | `data.py` | per-session bars from the raw store, quality flags (section 7), `adv20` from prior sessions' dollar volume |
 | `context.py` | `MarketContext` with the look-ahead guard (`signal-engine.md` 3.1) |
 | `engine.py` | the replay loop of section 1, session clock (entry window, FLATTENING at 15:45, forced close after the last bar) |
-| `broker.py` | the realistic fill model of section 2, participation cap, entry TTL, exit ladder, stop gap |
+| `broker.py` | the realistic fill model of section 2, participation cap, entry TTL, exit ladder, stop gap, resting target, raised (trailing) stops |
+| `trend.py` | hourly and weekly swing structure at a decision time, for `breakout_retest`'s trend filters |
 | `spread.py` | spread sources 2 and 3 of section 4, synthetic quotes on the tick grid |
 | `fees.py` | the date-ranged fee table of section 6 |
 | `risk.py` | the entry rule chain and sizing of `risk-manager.md` 2 and 3 |
@@ -332,7 +341,12 @@ it runs a parameter grid on a tuning window, runs the best few by expectancy
 in R (and the defaults) once on a later test window, and reports the number
 of combinations tried. `--strategy` picks the grid (`swing_trendline`,
 `breakout_retest`, or `breakout_retest_filters`, the second
-`breakout_retest` grid over stop floors and the volume filter); the test rows also list the exit reasons. The full rolling walk-forward and the deflation factor
+`breakout_retest` grid over stop floors and the volume filter;
+`breakout_retest_exits`, over the resting target, lower targets and the
+trailing stop; `breakout_retest_trend`, over the trend and volume filters).
+`--set key=value` fixes a parameter for every run, so the trend grid can
+start from exit settings picked on the earlier grid's tuning window. The
+test rows list the exit reasons and the risk rejections. The full rolling walk-forward and the deflation factor
 come with slice B.
 
 Slice B: steps 6 to 9, the point-in-time universe of section 7 including
@@ -340,6 +354,7 @@ delisted names (`phase0-results.md` Q4), and the walk-forward harness.
 
 ## 13. Changelog
 
+- v0.6: resting target and raised stops in the broker; sweep grids for `breakout_retest` 0.3.0, `--set`, rejection counts.
 - v0.5: `breakout_retest` adapter; the sweep takes `--strategy` and reports exit reasons.
 - v0.4: fixed-split parameter sweep script (section 12).
 

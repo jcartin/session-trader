@@ -17,6 +17,7 @@ from typing import Any, Protocol
 from session_trader.backtest.context import MarketContext
 from session_trader.backtest.data import ET
 from session_trader.backtest.spread import round_down
+from session_trader.backtest.trend import TrendOracle
 from session_trader.signals import breakout_retest as br
 from session_trader.signals import swing_trendline as st
 from session_trader.signals.swing import Pivot, pivots_at
@@ -38,6 +39,8 @@ class Candidate:
     expected_edge_pct: float
     spread_pct: float | None
     inputs: dict[str, Any]
+    # a resting sell limit placed when the entry fills (None: no resting target)
+    target_price: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +68,7 @@ class Strategy(Protocol):
     def on_bar(self, ctx: MarketContext) -> list[Candidate]: ...
     def exit_rule(self, position: OpenPosition, ctx: MarketContext) -> ExitSignal | None: ...
     def on_position_closed(self, position: OpenPosition) -> None: ...
+    def trail_stop(self, position: OpenPosition, ctx: MarketContext) -> float | None: ...
 
 
 @dataclass(slots=True)
@@ -201,6 +205,9 @@ class SwingTrendlineStrategy:
         if s is not None:
             s.last_line_key = position.candidate.inputs.get("line_key")
 
+    def trail_stop(self, position: OpenPosition, ctx: MarketContext) -> float | None:
+        return None
+
 
 class BreakoutRetestStrategy(SwingTrendlineStrategy):
     """Adapter for ``breakout_retest``; reuses the bar building and pivots above.
@@ -214,10 +221,16 @@ class BreakoutRetestStrategy(SwingTrendlineStrategy):
     name = br.NAME
     version = br.VERSION
 
-    def __init__(self, params: br.BreakoutRetestParams | None = None):
+    def __init__(
+        self, params: br.BreakoutRetestParams | None = None, trend: TrendOracle | None = None
+    ):
         self.params = params or br.BreakoutRetestParams()  # type: ignore[assignment]
         self.params_hash = _params_hash(self.params)
         self._state: dict[str, _SymbolState] = {}
+        p = self.params
+        if (p.hour_trend != "any" or p.week_trend != "any") and trend is None:  # type: ignore[attr-defined]
+            raise ValueError("hour_trend/week_trend filters need a TrendOracle")
+        self.trend = trend
 
     def warmup_bars(self) -> int:
         return self.params.warmup_bars()  # type: ignore[attr-defined]
@@ -235,6 +248,12 @@ class BreakoutRetestStrategy(SwingTrendlineStrategy):
         e = s.tracker.step(t, s.highs, s.lows, s.closes, s.known, s.volumes)
         if e is None:
             return []
+        trend: dict[str, str] = {}
+        if self.trend is not None:
+            for level, wanted in (("hour", p.hour_trend), ("week", p.week_trend)):
+                trend[level] = self.trend.structure(symbol, level, ctx.now())
+                if not br.trend_ok(trend[level], wanted):
+                    return []
         q = ctx.quote(symbol)
         if q is None:
             return []
@@ -270,7 +289,9 @@ class BreakoutRetestStrategy(SwingTrendlineStrategy):
                     "target": e.target,
                     "bar_index": t,
                     "quote": (q.bid, q.ask, q.source),
+                    "trend": trend,
                 },
+                target_price=e.target if p.exit_fill == "limit" else None,
             )
         ]
 
@@ -288,10 +309,29 @@ class BreakoutRetestStrategy(SwingTrendlineStrategy):
     def on_position_closed(self, position: OpenPosition) -> None:
         pass  # one attempt per line is enforced by the tracker
 
+    def trail_stop(self, position: OpenPosition, ctx: MarketContext) -> float | None:
+        """The trailed stop (``breakout_retest.trail_stop``) from completed
+        ``bar_minutes`` bars after the signal bar, or None when it does not move."""
+        p: br.BreakoutRetestParams = self.params  # type: ignore[assignment]
+        if p.trail_trigger_r <= 0:
+            return None
+        s = self._state.get(position.symbol)
+        if s is None or s.day != ctx.day:
+            return None
+        t0 = position.candidate.inputs["bar_index"]
+        after = s.highs[t0 + 1 :]
+        if not after:
+            return None
+        c = position.candidate
+        new = br.trail_stop(position.avg_entry, c.stop_price, position.stop, max(after), p)
+        return new if new > position.stop + 1e-9 else None
 
-def make_strategy(params: st.SwingTrendlineParams | br.BreakoutRetestParams) -> Strategy:
+
+def make_strategy(
+    params: st.SwingTrendlineParams | br.BreakoutRetestParams, trend: TrendOracle | None = None
+) -> Strategy:
     if isinstance(params, br.BreakoutRetestParams):
-        return BreakoutRetestStrategy(params)
+        return BreakoutRetestStrategy(params, trend)
     return SwingTrendlineStrategy(params)
 
 
